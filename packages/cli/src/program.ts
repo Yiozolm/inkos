@@ -30,6 +30,7 @@ import { createInteractCommand, type InteractCommandHooks } from "./commands/int
 import { createTuiCommand } from "./commands/tui.js";
 import { launchTui } from "./tui/app.js";
 import { workCommand } from "./commands/work.js";
+import { mcpCommand } from "./commands/mcp.js";
 
 const require = createRequire(import.meta.url);
 const { version } = require("../package.json") as { version: string };
@@ -96,6 +97,7 @@ export function createProgram(hooks: ProgramHooks = {}): Command {
     readInput: hooks.readInteractionInput,
   }));
   program.addCommand(createTuiCommand({ launchTui: hooks.launchTui }));
+  program.addCommand(mcpCommand);
 
   return program;
 }
@@ -105,7 +107,10 @@ export async function runProgram(
   hooks: ProgramHooks = {},
 ): Promise<void> {
   const program = createProgram(hooks);
-  program.hook("preAction", async () => {
+  program.hook("preAction", async (_thisCommand, actionCommand) => {
+    if (actionCommand.name() === "mcp" || actionCommand.parent?.name() === "mcp") {
+      return;
+    }
     let root: string;
     try { root = findProjectRoot(); }
     catch { return; } // init and help may run outside a project.
