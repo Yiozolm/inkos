@@ -904,6 +904,7 @@ describe("guardedPiNonStreaming", () => {
     expect(eventTypes).toEqual(expect.arrayContaining(["start", "text_delta", "toolcall_end", "done"]));
     expect(result.stopReason).toBe("toolUse");
     expect(result.content).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "thinking", thinking: "Provider planning state", thinkingSignature: "reasoning_content" }),
       expect.objectContaining({ type: "text", text: "I will create the work." }),
       expect.objectContaining({
         type: "toolCall",
@@ -925,5 +926,131 @@ describe("guardedPiNonStreaming", () => {
     }] }).result();
     const continuation = JSON.parse(fetchWithProxyMock.mock.calls[1]![1].body);
     expect(continuation.messages.find((message: {role: string}) => message.role === "assistant").reasoning_content).toBe("Provider planning state");
+  });
+
+  it("preserves reasoning_content across work-transition resumeAction in thinking mode", async () => {
+    const root = await mkdtemp(join(tmpdir(), "inkos-thinking-transition-"));
+    const request = "Create a work for the draft and finish.";
+    const calls: Array<{ messages: Array<{ role: string; reasoning_content?: unknown; tool_calls?: unknown[] }> }> = [];
+    const deepSeekFlashModel = { ...model, id: "deepseek-flash", name: "deepseek-flash", baseUrl: "https://api.deepseek.com" };
+    fetchWithProxyMock.mockImplementation(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      calls.push(body);
+      if (calls.length > 1) {
+        const assistantWithTools = body.messages.find(
+          (msg: { role: string; tool_calls?: unknown[] }) => msg.role === "assistant" && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0,
+        );
+        if (!assistantWithTools?.reasoning_content) {
+          return new Response(JSON.stringify({ error: { message: "The `reasoning_content` in the thinking mode must be passed back to the API." } }), { status: 400 });
+        }
+        return finishResponse("blocked", "Continued cleanly after work transition.");
+      }
+      return new Response(JSON.stringify({
+        choices: [{
+          finish_reason: "tool_calls",
+          message: {
+            reasoning_content: "Need to create the work before inspecting its artifacts.",
+            tool_calls: [{
+              id: "call-create-1",
+              type: "function",
+              function: {
+                name: "workspace__create_work",
+                arguments: JSON.stringify({ workId: "draft-work", profileId: "workspace-default", title: "Draft", language: "en", intent: request }),
+              },
+            }],
+          },
+        }],
+      }));
+    });
+    try {
+      const result = await runAgentSession({
+        projectRoot: root,
+        sessionId: "thinking-transition-fixture",
+        bookId: null,
+        workId: null,
+        profileId: "workspace-default",
+        sessionKind: "chat",
+        language: "en",
+        model: deepSeekFlashModel,
+        apiKey: "fixture",
+        stream: false,
+        pipeline: {} as never,
+      }, request);
+      expect(result.errorMessage).toBeUndefined();
+      expect(calls).toHaveLength(2);
+      const resumedAssistant = calls[1]!.messages.find(
+        (msg) => msg.role === "assistant" && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0,
+      );
+      expect(resumedAssistant?.reasoning_content).toBe("Need to create the work before inspecting its artifacts.");
+    } finally {
+      evictAgentCache("thinking-transition-fixture");
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("backfills reasoning_content on synthetic resumeAction tool_calls for thinking models without touching plain OpenAI", async () => {
+    const root = await mkdtemp(join(tmpdir(), "inkos-thinking-resume-fallback-"));
+    const request = "Continue after host-confirmed action.";
+    const resumeAction = {
+      toolCallId: "confirmed-1",
+      capabilityId: "adaptation",
+      actionId: "continuation_import",
+      parameters: { sourcePath: "source.txt" },
+      result: { status: "success" as const, summary: "Imported", content: "Imported", artifacts: [], observations: [], data: { kind: "book_created", workId: "book" } },
+    };
+    const deepSeekCalls: Array<{ messages: Array<{ role: string; reasoning_content?: unknown; tool_calls?: unknown[] }> }> = [];
+    const openAICalls: Array<{ messages: Array<{ role: string; reasoning_content?: unknown; tool_calls?: unknown[] }> }> = [];
+    try {
+      fetchWithProxyMock.mockImplementation(async (_url: string, init: RequestInit) => {
+        deepSeekCalls.push(JSON.parse(String(init.body)));
+        return finishResponse("blocked", "Done");
+      });
+      await runAgentSession({
+        projectRoot: root,
+        sessionId: "thinking-fallback-ds",
+        bookId: null,
+        workId: null,
+        profileId: "workspace-default",
+        sessionKind: "chat",
+        language: "en",
+        model: { ...model, id: "deepseek-flash", name: "deepseek-flash", baseUrl: "https://api.deepseek.com" },
+        apiKey: "fixture",
+        stream: false,
+        pipeline: {} as never,
+        resumeAction,
+      }, request);
+      const dsAssistant = deepSeekCalls[0]!.messages.find(
+        (msg) => msg.role === "assistant" && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0,
+      );
+      expect(typeof dsAssistant?.reasoning_content).toBe("string");
+      expect(String(dsAssistant?.reasoning_content).trim().length).toBeGreaterThan(0);
+
+      fetchWithProxyMock.mockImplementation(async (_url: string, init: RequestInit) => {
+        openAICalls.push(JSON.parse(String(init.body)));
+        return finishResponse("blocked", "Done");
+      });
+      await runAgentSession({
+        projectRoot: root,
+        sessionId: "thinking-fallback-openai",
+        bookId: null,
+        workId: null,
+        profileId: "workspace-default",
+        sessionKind: "chat",
+        language: "en",
+        model: { ...model, id: "gpt-4o", name: "gpt-4o", baseUrl: "https://api.openai.com/v1", reasoning: false },
+        apiKey: "fixture",
+        stream: false,
+        pipeline: {} as never,
+        resumeAction,
+      }, request);
+      const oaiAssistant = openAICalls[0]!.messages.find(
+        (msg) => msg.role === "assistant" && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0,
+      );
+      expect(oaiAssistant).not.toHaveProperty("reasoning_content");
+    } finally {
+      evictAgentCache("thinking-fallback-ds");
+      evictAgentCache("thinking-fallback-openai");
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

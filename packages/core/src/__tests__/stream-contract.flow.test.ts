@@ -424,3 +424,118 @@ it('requests only prose when keeping choices and retains option regeneration as 
   expect(requests.map(r=>Object.keys(r.tools[0].function.parameters.properties).sort())).toEqual([['sceneText'],['sceneText','suggestedActions']]);
  }finally{server.closeAllConnections();await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));}
 },15000);
+
+it('preserves reasoning_content across streaming work-transition and backfills synthetic resumeAction tool calls', async () => {
+  const { runAgentSession, evictAgentCache } = await import('../agent/agent-session.js');
+  const root = await mkdtemp(join(tmpdir(), 'inkos-stream-thinking-transition-'));
+  const requests: Array<{ messages: Array<{ role: string; reasoning_content?: unknown; tool_calls?: unknown[] }> }> = [];
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    requests.push(body);
+    const assistantWithTools = body.messages.find(
+      (m: { role: string; tool_calls?: unknown[] }) => m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0,
+    );
+    if (assistantWithTools && (typeof assistantWithTools.reasoning_content !== 'string' || !assistantWithTools.reasoning_content.trim())) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'The `reasoning_content` in the thinking mode must be passed back to the API.' } }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    if (requests.length === 1) {
+      res.write(`data: ${JSON.stringify({ id: 'ds-1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: 'Streamed DeepSeek reasoning before work creation.' }, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ id: 'ds-1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_ds_1', type: 'function', function: { name: 'workspace__create_work', arguments: JSON.stringify({ workId: 'ds-work', profileId: 'workspace-default', title: 'DS Work', language: 'en', intent: 'Create work' }) } }] }, finish_reason: null }] })}\n\n`);
+      res.end(`data: ${JSON.stringify({ id: 'ds-1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\n`);
+      return;
+    }
+    res.write(`data: ${JSON.stringify({ id: 'ds-2', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: 'Closing turn.' }, finish_reason: null }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ id: 'ds-2', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_finish', type: 'function', function: { name: 'finish_turn', arguments: JSON.stringify({ status: 'blocked', message: 'Done.' }) } }] }, finish_reason: null }] })}\n\n`);
+    res.end(`data: ${JSON.stringify({ id: 'ds-2', object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\n`);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const client = createLLMClient({
+      service: 'custom',
+      provider: 'openai',
+      configSource: 'env',
+      model: 'deepseek-flash',
+      apiKey: 'fixture',
+      baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
+      apiFormat: 'chat',
+      stream: true,
+      thinkingBudget: 0,
+    });
+    const settledDelivery = {
+      version: 1 as const,
+      authorRequest: 'Create work',
+      declared: true,
+      coverQuote: null,
+      sourceBindingQuote: null,
+      coverStorySourceQuote: null,
+      reviewSubjectsVersion: 3 as const,
+      requestedEdits: [],
+      currentReviewSubjects: [],
+      generationRequirementsChecked: true as const,
+      exportFormatChecked: true as const,
+      steps: [],
+      receipts: [],
+    };
+    const transitioned = await runAgentSession({
+      projectRoot: root,
+      sessionId: 'stream-thinking-transition',
+      bookId: null,
+      workId: null,
+      profileId: 'workspace-default',
+      sessionKind: 'chat',
+      language: 'en',
+      model: client._piModel!,
+      apiKey: 'fixture',
+      stream: true,
+      pipeline: {} as never,
+      deliveryState: settledDelivery,
+    }, 'Create work');
+    expect(transitioned.errorMessage).toBeUndefined();
+    expect(requests).toHaveLength(2);
+    const secondAssistant = requests[1]!.messages.find(
+      (m) => m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0,
+    );
+    expect(secondAssistant?.reasoning_content).toBe('Streamed DeepSeek reasoning before work creation.');
+
+    const confirmed = await runAgentSession({
+      projectRoot: root,
+      sessionId: 'stream-thinking-confirmed',
+      bookId: null,
+      workId: null,
+      profileId: 'workspace-default',
+      sessionKind: 'chat',
+      language: 'en',
+      model: client._piModel!,
+      apiKey: 'fixture',
+      stream: true,
+      pipeline: {} as never,
+      deliveryState: { ...settledDelivery, authorRequest: 'Continue after confirmed import' },
+      resumeAction: {
+        toolCallId: 'confirmed-stream-1',
+        capabilityId: 'adaptation',
+        actionId: 'continuation_import',
+        parameters: { sourcePath: 'draft.txt' },
+        result: { status: 'success', summary: 'Imported', content: 'Imported', artifacts: [], observations: [], data: { kind: 'book_created', workId: 'book' } },
+      },
+    }, 'Continue after confirmed import');
+    expect(confirmed.errorMessage).toBeUndefined();
+    expect(requests).toHaveLength(3);
+    const thirdAssistant = requests[2]!.messages.find(
+      (m) => m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0,
+    );
+    expect(typeof thirdAssistant?.reasoning_content).toBe('string');
+    expect(String(thirdAssistant?.reasoning_content).trim().length).toBeGreaterThan(0);
+  } finally {
+    evictAgentCache('stream-thinking-transition');
+    evictAgentCache('stream-thinking-confirmed');
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15000);

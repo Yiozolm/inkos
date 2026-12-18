@@ -12,7 +12,7 @@ export async function recoverInterruptedActionResults(
   sessionKind?: SessionKind,
 ) {
   const exchanges = interruptedToolExchanges(await readTranscriptEvents(root, sessionId), sessionKind, input);
-  const completed: Array<{ toolName: string; parameters: unknown; result: ActionResult }> = [];
+  const completed: Array<{ toolName: string; parameters: unknown; result: ActionResult; assistantMessage?: unknown }> = [];
   const partial: Array<{
     toolName: string;
     current: ActionArtifactRef[];
@@ -56,7 +56,7 @@ export async function recoverInterruptedActionResults(
     }
     const toolName = String(exchange.call.name);
     if (missing.length) partial.push({toolName, current, missing});
-    else completed.push({toolName, parameters:exchange.call.arguments, result:parsed.data});
+    else completed.push({toolName, parameters:exchange.call.arguments, result:parsed.data, assistantMessage: exchange.assistant.message});
   }
   return {completed, partial};
 }

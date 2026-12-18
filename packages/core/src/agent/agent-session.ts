@@ -168,6 +168,10 @@ export interface AgentSessionConfig {
     readonly actionId: string;
     readonly parameters: Record<string, unknown>;
     readonly result: ActionResult;
+    /** Thinking blocks from the assistant turn that invoked this action, when replaying on the same model. */
+    readonly thinkingBlocks?: ReadonlyArray<Extract<AssistantMessage["content"][number], { type: "thinking" }>>;
+    /** Model identity of the assistant turn that produced thinkingBlocks. */
+    readonly sourceModel?: { readonly api?: string; readonly provider?: string; readonly model?: string };
   };
 }
 
@@ -618,21 +622,65 @@ async function executeSelectedSessionAction(
   await finish(result, false);
 }
 
+type AssistantThinkingBlock = Extract<AssistantMessage["content"][number], { type: "thinking" }>;
+
+function assistantModelIdentity(
+  message: unknown,
+): { readonly api?: string; readonly provider?: string; readonly model?: string } | undefined {
+  if (!message || typeof message !== "object") return undefined;
+  const raw = message as { api?: unknown; provider?: unknown; model?: unknown };
+  const api = typeof raw.api === "string" ? raw.api : undefined;
+  const provider = typeof raw.provider === "string" ? raw.provider : undefined;
+  const model = typeof raw.model === "string" ? raw.model : undefined;
+  return api || provider || model ? { api, provider, model } : undefined;
+}
+
+function sameAssistantModelIdentity(
+  source: { readonly api?: unknown; readonly provider?: unknown; readonly model?: unknown } | undefined,
+  target: Model<Api>,
+): boolean {
+  if (!source) return true;
+  return source.api === target.api && source.provider === target.provider && source.model === target.id;
+}
+
+function assistantThinkingBlocks(message: unknown, targetModel?: Model<Api>): AssistantThinkingBlock[] {
+  if (!message || typeof message !== "object") return [];
+  const raw = message as { role?: unknown; content?: unknown; api?: unknown; provider?: unknown; model?: unknown };
+  if (raw.role !== "assistant" || !Array.isArray(raw.content)) return [];
+  if (targetModel && !sameAssistantModelIdentity(raw, targetModel)) return [];
+  return raw.content.filter((block): block is AssistantThinkingBlock => (
+    Boolean(block)
+    && typeof block === "object"
+    && (block as { type?: unknown }).type === "thinking"
+    && (
+      (typeof (block as { thinking?: unknown }).thinking === "string" && (block as { thinking: string }).thinking.trim().length > 0)
+      || Boolean((block as { thinkingSignature?: unknown }).thinkingSignature)
+      || (block as { redacted?: unknown }).redacted === true
+    )
+  ));
+}
+
 function resumedActionMessages(
   model: Model<Api>,
   action: NonNullable<AgentSessionConfig["resumeAction"]>,
 ): readonly [AssistantMessage, ToolResultMessage<ActionResult & { displayText: string }>] {
   const toolName = capabilityToolName(action.capabilityId, action.actionId);
   const timestamp = Date.now();
+  const thinkingBlocks = sameAssistantModelIdentity(action.sourceModel, model)
+    ? (action.thinkingBlocks ?? []).filter((block) => block.type === "thinking")
+    : [];
   return [
     {
       role: "assistant",
-      content: [{
-        type: "toolCall",
-        id: action.toolCallId,
-        name: toolName,
-        arguments: action.parameters,
-      }],
+      content: [
+        ...thinkingBlocks,
+        {
+          type: "toolCall",
+          id: action.toolCallId,
+          name: toolName,
+          arguments: action.parameters,
+        },
+      ],
       api: model.api,
       provider: model.provider,
       model: model.id,
@@ -842,6 +890,8 @@ export async function runAgentSession(
       await delivery.record(config.projectRoot, [], action.current);
     }
     const latestRecovered = recovery.completed.at(-1);
+    const recoveredThinking = assistantThinkingBlocks(latestRecovered?.assistantMessage);
+    const recoveredModel = assistantModelIdentity(latestRecovered?.assistantMessage);
     let currentConfig = config;
     if (latestRecovered || recovery.partial.length) {
       currentConfig = {
@@ -852,6 +902,10 @@ export async function runAgentSession(
           actionId:latestRecovered.toolName.split('__')[1]!,
           parameters:latestRecovered.parameters as Record<string,unknown>,
           result:latestRecovered.result,
+          ...(recoveredThinking.length ? {
+            thinkingBlocks: recoveredThinking,
+            ...(recoveredModel ? { sourceModel: recoveredModel } : {}),
+          } : {}),
         }} : {}),
         backgroundTaskContext: [config.backgroundTaskContext,
           "This submission resumes an interrupted request. Recovered operations have verified outputs. Compare their versioned receipts with the author's request and current Work. When an operation already covers the intended edition, bind its sources to the outstanding steps with bind_delivery_sources and check completion. Reperform an operation if the scope or edition differs.",
@@ -1166,10 +1220,15 @@ async function runAgentSessionUnlocked(
               const createdWork = await loadSurfaceWork(projectRoot, createdId);
               if (createdWork) {
                 const targetSession = await transitionSessionToWork(projectRoot, sessionId, cached.workId, createdWork.id);
+                const sourceThinking = assistantThinkingBlocks(lastAssistantMessage(cached.agent.state.messages), model);
                 cached.pendingWorkTransition = { work: createdWork, action: {
                   replayOnly: true,
                   toolCallId: `work-transition-${randomUUID()}`, capabilityId, actionId,
                   parameters: parameters as Record<string, unknown>, result,
+                  ...(sourceThinking.length ? {
+                    thinkingBlocks: sourceThinking,
+                    sourceModel: { api: model.api, provider: model.provider, model: model.id },
+                  } : {}),
                 } };
                 config.onWorkTransition?.(targetSession);
               }

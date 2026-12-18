@@ -41,7 +41,7 @@ function retryOutputBudget(model:Model<Api>, inputTokens:number, current:number,
 }
 
 function prepareResultRequest(payload:unknown,model:Model<Api>,options?:ResultStreamOptions){
-  const body=applyModelRequestCapabilities(payload,model,options?.toolChoice);
+  const body=ensureThinkingToolCallReasoning(applyModelRequestCapabilities(payload,model,options?.toolChoice),model);
   if(options?.requireToolAfterTruncation && body && typeof body==="object" && "tool_choice" in body && body.tool_choice==="required"){
     const {tool_choice:_required,...automatic}=body;
     return {body:automatic,canRecoverTruncation:true};
@@ -425,6 +425,67 @@ function emptyAssistantMessage(model: Model<Api>): AssistantMessage {
   };
 }
 
+const FALLBACK_THINKING_TOOL_REASONING = "Proceeding with the tool call.";
+
+function isOpenAINativeEndpoint(baseUrl: string): boolean {
+  try {
+    return new URL(baseUrl).hostname.toLowerCase() === "api.openai.com";
+  } catch {
+    return false;
+  }
+}
+
+function isDeepSeekApiHost(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === "api.deepseek.com" || host.endsWith(".deepseek.com");
+  } catch {
+    return false;
+  }
+}
+
+function payloadMayRequireReasoningContent(body: Record<string, unknown>, model: Model<Api>): boolean {
+  if (model.api !== "openai-completions") return false;
+  const thinking = body.thinking && typeof body.thinking === "object"
+    ? (body.thinking as { type?: unknown }).type
+    : undefined;
+  const templateKwargs = body.chat_template_kwargs && typeof body.chat_template_kwargs === "object"
+    ? (body.chat_template_kwargs as { enable_thinking?: unknown }).enable_thinking
+    : undefined;
+  if (thinking === "disabled" || body.enable_thinking === false || templateKwargs === false) return false;
+  if (thinking === "enabled" || body.enable_thinking === true || templateKwargs === true) return true;
+  if (model.reasoning && !isOpenAINativeEndpoint(model.baseUrl)) return true;
+  if (Array.isArray(body.messages) && body.messages.some((msg) => (
+    Boolean(msg)
+    && typeof msg === "object"
+    && (msg as { role?: unknown }).role === "assistant"
+    && typeof (msg as { reasoning_content?: unknown }).reasoning_content === "string"
+  ))) {
+    return true;
+  }
+  if (/^deepseek-(?:reasoner|flash|pro|v4(?:\.\d+)*-)/iu.test(model.id)) return true;
+  if (isDeepSeekApiHost(model.baseUrl) && !/^deepseek-chat$/iu.test(model.id)) return true;
+  if (/^kimi-k2(?:\.[5-9]|-thinking)/iu.test(model.id)) return true;
+  if (/^glm-(?:4\.[5-9]|[5-9])/iu.test(model.id)) return true;
+  return false;
+}
+
+function ensureThinkingToolCallReasoning(payload: unknown, model: Model<Api>): unknown {
+  if (!payload || typeof payload !== "object") return payload;
+  const body = payload as Record<string, unknown>;
+  if (!Array.isArray(body.messages) || !payloadMayRequireReasoningContent(body, model)) return payload;
+  let changed = false;
+  const messages = body.messages.map((entry) => {
+    if (!entry || typeof entry !== "object") return entry;
+    const msg = entry as Record<string, unknown>;
+    if (msg.role !== "assistant" || !Array.isArray(msg.tool_calls) || msg.tool_calls.length === 0) return entry;
+    if (typeof msg.reasoning_content === "string" && msg.reasoning_content.trim().length > 0) return entry;
+    changed = true;
+    return { ...msg, reasoning_content: FALLBACK_THINKING_TOOL_REASONING };
+  });
+  return changed ? { ...body, messages } : payload;
+}
+
 function explicitDeepSeekThinkingMode(payload: unknown, model: Model<Api>): unknown {
   if (!/^deepseek-v4(?:\.\d+)*-/iu.test(model.id) || !payload || typeof payload !== "object") return payload;
   // V4 enables high-effort thinking when the field is absent. Match the
@@ -507,7 +568,7 @@ function populateAssistantMessage(output: AssistantMessage, json: Record<string,
   const message = choice?.message ?? {};
   const finishReason = String(choice?.finish_reason ?? "stop");
   const reasoning = typeof message.reasoning_content === "string" ? message.reasoning_content.trim() : "";
-  if (reasoning) output.content.push({ type: "thinking", thinking: reasoning });
+  if (reasoning) output.content.push({ type: "thinking", thinking: reasoning, thinkingSignature: "reasoning_content" });
   const text = typeof message.content === "string"
     ? message.content
     : Array.isArray(message.content)
