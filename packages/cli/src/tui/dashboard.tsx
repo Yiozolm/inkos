@@ -3,15 +3,15 @@ import {
   appendInteractionMessage,
   type InteractionSession,
 } from "@actalk/inkos-core";
-import { Box, Text, useApp, useInput } from "ink";
+import { Box, Text, useApp, useInput, useWindowSize } from "ink";
 import { processTuiAgentInput } from "./agent-input.js";
 import { describeActivityState } from "./activity-state.js";
 import { resolveComposerCaretState } from "./composer-caret.js";
 import { resolveChatDepthProfile, type ChatDepth } from "./chat-depth.js";
 import { appendStreamingAssistantChunk, createOptimisticUserMessageSession } from "./chat-draft.js";
 import { renderComposerDisplay } from "./composer-display.js";
-import { renderMarkdown } from "./markdown.js";
-import { buildDashboardViewModel, type DashboardMessageRow } from "./dashboard-model.js";
+import { buildDashboardViewModel, type DashboardConversationLine } from "./dashboard-model.js";
+import { displayWidth } from "./viewport-lines.js";
 import { buildInputHistory, moveHistoryCursor } from "./input-history.js";
 import { getTuiCopy, type TuiLocale } from "./i18n.js";
 import { loadProjectSession, persistProjectSession, resolveSessionActiveBook } from "./session-store.js";
@@ -44,6 +44,8 @@ export interface InkTuiDashboardProps {
   readonly selectedSlashIndex?: number;
   readonly showComposerCursor?: boolean;
   readonly scrollOffset?: number;
+  readonly terminalRows?: number;
+  readonly terminalColumns?: number;
   readonly onInputChange?: (value: string) => void;
   readonly onSubmit?: (value: string) => void;
 }
@@ -63,8 +65,20 @@ export interface InkTuiAppProps {
   };
 }
 
+function computeComposerExtraLines(text: string, terminalColumns: number): number {
+  const innerWidth = Math.max(10, terminalColumns - 10);
+  const lines = Math.max(1, Math.ceil(Math.max(1, displayWidth(text)) / innerWidth));
+  return Math.min(3, lines - 1);
+}
+
 export function InkTuiDashboard(props: InkTuiDashboardProps): React.JSX.Element {
   const copy = getTuiCopy(props.locale);
+  const terminalColumns = Math.max(24, props.terminalColumns ?? process.stdout.columns ?? 80);
+  const terminalRows = Math.max(8, props.terminalRows ?? process.stdout.rows ?? 24);
+  const composer = renderComposerDisplay(props.inputValue, copy.composer.placeholder, props.showComposerCursor ?? false);
+  const composerDisplayText = `${composer.textBeforeCursor}${composer.cursor}${composer.textAfterCursor}`;
+  const composerExtraLines = computeComposerExtraLines(composerDisplayText, terminalColumns);
+  const slashCount = props.slashSuggestions?.length ?? 0;
   const model = buildDashboardViewModel({
     copy,
     projectName: props.projectName,
@@ -75,33 +89,36 @@ export function InkTuiDashboard(props: InkTuiDashboardProps): React.JSX.Element 
     isSubmitting: props.isSubmitting,
     lastError: props.lastError,
     sinceTimestamp: props.sinceTimestamp,
+    terminalRows,
+    terminalColumns,
     scrollOffset: props.scrollOffset,
+    composerExtraLines,
+    slashSuggestionCount: slashCount,
   });
   const activeAccent = props.isSubmitting ? WARM_ACCENT : statusColor(model.executionStatus);
-  const composer = renderComposerDisplay(props.inputValue, model.composerPlaceholder, props.showComposerCursor ?? false);
 
-  const separatorWidth = Math.max(20, (process.stdout.columns ?? 60) - 8);
+  const separatorWidth = Math.max(10, model.terminalColumns - 4);
   const thinRule = "─".repeat(separatorWidth);
 
   return (
-    <Box flexDirection="column" width="100%" paddingX={2}>
+    <Box flexDirection="column" width="100%" height={model.terminalRows} paddingX={2} overflow="hidden">
       {/* Header bar */}
-      <Text color={WARM_MUTED}>{model.headerLine}</Text>
+      <Text color={WARM_MUTED} wrap="truncate-end">{model.headerLine}</Text>
       <Text color={WARM_BORDER}>{thinRule}</Text>
 
-      {/* Conversation area */}
-      <Box flexDirection="column" marginTop={1} flexGrow={1}>
-        {model.messageRows.length > 0 ? (
-          model.messageRows.map((row) => <ConversationRow key={row.key} row={row} />)
+      {/* Conversation area — strictly bounded to prevent viewport overflow in pwsh/ConPTY */}
+      <Box flexDirection="column" marginTop={1} height={model.conversationHeight} overflow="hidden">
+        {model.visibleLines.length > 0 ? (
+          model.visibleLines.map((line) => <ConversationLineRow key={line.key} line={line} />)
         ) : (
-          <Box marginY={1}>
-            <Text color={WARM_MUTED} italic>  {copy.composer.emptyConversation}</Text>
+          <Box height={1} overflow="hidden">
+            <Text color={WARM_MUTED} italic wrap="truncate-end">  {copy.composer.emptyConversation}</Text>
           </Box>
         )}
       </Box>
 
       {/* Composer area */}
-      <Box flexDirection="column" marginTop={1}>
+      <Box flexDirection="column" marginTop={1} flexShrink={0}>
         <Text color={WARM_BORDER}>{thinRule}</Text>
 
         {/* Composer input */}
@@ -112,8 +129,9 @@ export function InkTuiDashboard(props: InkTuiDashboardProps): React.JSX.Element 
           borderStyle="round"
           borderColor={props.isSubmitting ? STATUS_ACTIVE : WARM_BORDER}
           paddingX={1}
+          overflow="hidden"
         >
-          <Box>
+          <Box height={1 + composerExtraLines} overflow="hidden">
             <Text color={props.isSubmitting ? STATUS_ACTIVE : WARM_ACCENT} bold>
               ›{" "}
             </Text>
@@ -135,13 +153,13 @@ export function InkTuiDashboard(props: InkTuiDashboardProps): React.JSX.Element 
           </Box>
           {/* Slash command suggestions */}
           {props.slashSuggestions && props.slashSuggestions.length > 0 ? (
-            <Box flexDirection="column" marginTop={1} borderTop borderColor={WARM_BORDER}>
+            <Box flexDirection="column" marginTop={1} borderTop borderColor={WARM_BORDER} overflow="hidden">
               {props.slashSuggestions.slice(0, 6).map((suggestion, index) => {
                 const isSelected = index === (props.selectedSlashIndex ?? 0);
                 return (
-                  <Box key={suggestion}>
+                  <Box key={suggestion} height={1} overflow="hidden">
                     <Text color={isSelected ? WARM_ACCENT : WARM_BORDER}>{isSelected ? "› " : "  "}</Text>
-                    <Text color={isSelected ? WARM_REPLY : WARM_MUTED} bold={isSelected}>
+                    <Text color={isSelected ? WARM_REPLY : WARM_MUTED} bold={isSelected} wrap="truncate-end">
                       {suggestion}
                     </Text>
                   </Box>
@@ -150,9 +168,9 @@ export function InkTuiDashboard(props: InkTuiDashboardProps): React.JSX.Element 
             </Box>
           ) : null}
         </Box>
-        <Box marginTop={1}>
+        <Box marginTop={1} height={1} overflow="hidden">
           <ExecutionBadge status={model.executionStatus} color={activeAccent} />
-          <Text color={activeAccent}> {model.statusPrimaryLine}</Text>
+          <Text color={activeAccent} wrap="truncate-end"> {model.statusPrimaryLine}</Text>
         </Box>
       </Box>
     </Box>
@@ -161,6 +179,7 @@ export function InkTuiDashboard(props: InkTuiDashboardProps): React.JSX.Element 
 
 export function InkTuiApp(props: InkTuiAppProps): React.JSX.Element {
   const { exit } = useApp();
+  const { columns: terminalColumns, rows: terminalRows } = useWindowSize();
   const copy = getTuiCopy(props.locale);
   const [session, setSession] = useState(props.initialSession);
   const [inputValue, setInputValue] = useState("");
@@ -190,6 +209,22 @@ export function InkTuiApp(props: InkTuiAppProps): React.JSX.Element {
     inputValue,
     isSubmitting,
     blinkTick: 0,
+  });
+  const scrollMetrics = buildDashboardViewModel({
+    copy,
+    projectName: props.projectName,
+    activeBookTitle: session.activeBookId,
+    modelLabel,
+    depthLabel: copy.depthLabels[chatDepth],
+    session,
+    isSubmitting,
+    lastError,
+    sinceTimestamp,
+    terminalRows,
+    terminalColumns,
+    scrollOffset,
+    composerExtraLines: computeComposerExtraLines(inputValue || copy.composer.placeholder, terminalColumns),
+    slashSuggestionCount: slashSuggestions.length,
   });
 
   useEffect(() => {
@@ -252,14 +287,21 @@ export function InkTuiApp(props: InkTuiAppProps): React.JSX.Element {
       return;
     }
 
-    // Page Up / Page Down for conversation scrolling
-    // Raw sequences: Page Up = \x1b[5~ , Page Down = \x1b[6~
-    if (_input === "\x1b[5~") {
-      const maxOffset = Math.max(0, session.messages.length - 4);
-      setScrollOffset((cur) => Math.min(maxOffset, cur + 3));
+    // Page Up / Page Down / Ctrl+U / Ctrl+D / Shift+Up / Shift+Down for line-based scrolling
+    const pageStep = Math.max(3, Math.floor(scrollMetrics.conversationHeight / 2));
+    if (key.pageUp || _input === "\x1b[5~" || (key.ctrl && _input.toLowerCase() === "u")) {
+      setScrollOffset((cur) => Math.min(scrollMetrics.maxScrollOffset, cur + pageStep));
       return;
     }
-    if (_input === "\x1b[6~") {
+    if (key.pageDown || _input === "\x1b[6~" || (key.ctrl && _input.toLowerCase() === "d")) {
+      setScrollOffset((cur) => Math.max(0, cur - pageStep));
+      return;
+    }
+    if (key.shift && key.upArrow) {
+      setScrollOffset((cur) => Math.min(scrollMetrics.maxScrollOffset, cur + 3));
+      return;
+    }
+    if (key.shift && key.downArrow) {
       setScrollOffset((cur) => Math.max(0, cur - 3));
       return;
     }
@@ -332,6 +374,7 @@ export function InkTuiApp(props: InkTuiAppProps): React.JSX.Element {
 
         if (localCommand === "clear") {
           setLastError(undefined);
+          setScrollOffset(0);
           setSinceTimestamp(Date.now());
           return;
         }
@@ -431,7 +474,9 @@ export function InkTuiApp(props: InkTuiAppProps): React.JSX.Element {
       slashSuggestions={slashSuggestions}
       selectedSlashIndex={selectedSlashIndex}
       showComposerCursor={composerCaret.visible}
-      scrollOffset={scrollOffset}
+      scrollOffset={scrollMetrics.scrollOffset}
+      terminalRows={terminalRows}
+      terminalColumns={terminalColumns}
       onInputChange={(value) => {
         setInputValue(value);
         setSelectedSlashIndex(0);
@@ -449,45 +494,33 @@ function formatModelOverrideLabel(model: string, defaultLabel: string): string {
   return provider ? `${model} (${provider})` : model;
 }
 
-function ConversationRow(props: { readonly row: DashboardMessageRow }): React.JSX.Element {
-  const { role, content } = props.row;
+function ConversationLineRow(props: { readonly line: DashboardConversationLine }): React.JSX.Element {
+  const { role, prefix, text } = props.line;
 
-  // Terminal.app: use the same simple layout as the main branch to avoid
-  // triggering CoreGraphics crashes from complex Box nesting + ANSI codes.
+  if (role === "spacer") {
+    return (
+      <Box height={1} overflow="hidden">
+        <Text> </Text>
+      </Box>
+    );
+  }
+
+  const color = role === "user" ? ROLE_USER : role === "system" ? ROLE_SYSTEM : WARM_REPLY;
+  const prefixColor = role === "assistant" ? WARM_ACCENT : color;
+
   if (isAppleTerminal) {
-    const prefix = role === "user" ? "│ " : role === "system" ? "· " : "◆ ";
-    const color = role === "user" ? ROLE_USER : role === "system" ? ROLE_SYSTEM : WARM_REPLY;
     return (
-      <Box marginBottom={1}>
-        <Text color={role === "assistant" ? WARM_ACCENT : color}>{prefix}</Text>
-        <Text color={color}>{content}</Text>
+      <Box height={1} overflow="hidden">
+        <Text color={prefixColor}>{prefix}</Text>
+        <Text color={color} wrap="truncate-end">{text}</Text>
       </Box>
     );
   }
 
-  if (role === "user") {
-    return (
-      <Box flexDirection="row" marginBottom={1}>
-        <Box minWidth={2}><Text color={ROLE_USER}>│</Text></Box>
-        <Box flexDirection="column" flexShrink={1}><Text color={ROLE_USER}>{content}</Text></Box>
-      </Box>
-    );
-  }
-
-  if (role === "system") {
-    return (
-      <Box flexDirection="row" marginBottom={1}>
-        <Box minWidth={2}><Text color={ROLE_SYSTEM}>·</Text></Box>
-        <Box flexDirection="column" flexShrink={1}><Text color={ROLE_SYSTEM}>{content}</Text></Box>
-      </Box>
-    );
-  }
-
-  // assistant — render markdown (bold, tables, code, etc.)
   return (
-    <Box flexDirection="row" marginBottom={1}>
-      <Box minWidth={2}><Text color={WARM_ACCENT}>◆</Text></Box>
-      <Box flexDirection="column" flexShrink={1}><Text color={WARM_REPLY}>{renderMarkdown(content)}</Text></Box>
+    <Box flexDirection="row" height={1} overflow="hidden">
+      <Box minWidth={2} flexShrink={0}><Text color={prefixColor}>{prefix}</Text></Box>
+      <Text color={color} wrap="truncate-end">{text}</Text>
     </Box>
   );
 }
@@ -520,23 +553,6 @@ function statusIcon(status: string): string {
       return "◉";
     default:
       return "●";
-  }
-}
-
-function MutedText(props: { readonly children: React.ReactNode }): React.JSX.Element {
-  return <Text color={WARM_MUTED}>{props.children}</Text>;
-}
-
-function messageColor(role: DashboardMessageRow["role"]): string {
-  switch (role) {
-    case "user":
-      return WARM_MUTED;
-    case "assistant":
-      return WARM_REPLY;
-    case "system":
-      return WARM_ACCENT;
-    default:
-      return WARM_REPLY;
   }
 }
 

@@ -2,20 +2,28 @@ import { Marked } from "marked";
 import { markedTerminal } from "marked-terminal";
 import { isAppleTerminal } from "./theme.js";
 
-const marked = new Marked();
-marked.use(markedTerminal({
-  // Terminal width minus paddingX(2*2) + prefix(2) + margin(2) = 8, plus extra 2 for safety
-  width: Math.min(process.stdout.columns ?? 80, 100) - 10,
-  reflowText: true,
-  showSectionPrefix: false,
-  tab: 2,
-  // Preserve inline formatting through reflow: keep ** markers as plain text
-  // so reflowText won't split ANSI codes across lines. Post-process converts them.
-  listitem: (text: string) => text,
-  strong: (text: string) => `**${text}**`,
-  // cli-table3 defaults table headers to red; disable to inherit parent color
-  tableOptions: { style: { head: [] } },
-}) as never);
+const markedCache = new Map<number, Marked>();
+
+function getMarked(width?: number): Marked {
+  const resolvedWidth = Math.max(20, Math.min(width ?? (process.stdout.columns ?? 80) - 10, 100));
+  const cached = markedCache.get(resolvedWidth);
+  if (cached) return cached;
+  const instance = new Marked();
+  instance.use(markedTerminal({
+    width: resolvedWidth,
+    reflowText: true,
+    showSectionPrefix: false,
+    tab: 2,
+    // Preserve inline formatting through reflow: keep ** markers as plain text
+    // so reflowText won't split ANSI codes across lines. Post-process converts them.
+    listitem: (text: string) => text,
+    strong: (text: string) => `**${text}**`,
+    // cli-table3 defaults table headers to red; disable to inherit parent color
+    tableOptions: { style: { head: [] } },
+  }) as never);
+  markedCache.set(resolvedWidth, instance);
+  return instance;
+}
 
 const BOLD_ON = "\x1b[1m";
 const BOLD_OFF = "\x1b[22m";
@@ -50,9 +58,9 @@ function postProcessPlain(text: string): string {
     .replace(/\*\*(.+?)\*\*/g, "$1");
 }
 
-export function renderMarkdown(text: string): string {
+export function renderMarkdown(text: string, width?: number): string {
   try {
-    const rendered = marked.parse(text);
+    const rendered = getMarked(width).parse(text);
     if (typeof rendered !== "string") {
       return text;
     }

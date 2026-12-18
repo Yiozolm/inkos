@@ -118,7 +118,11 @@ export async function launchTui(
         initialSession: session,
         chatStreamBridge,
       }),
-      { exitOnCtrlC: true },
+      {
+        exitOnCtrlC: true,
+        alternateScreen: true,
+        incrementalRendering: true,
+      },
     );
     await app.waitUntilExit();
   } finally {
