@@ -32,6 +32,9 @@ import {readShortProductionState} from '../pipeline/short-production-state.js';
 import {TurnArtifactDeliveries} from '../agent/turn-completion.js';
 import {syncWorkSourceArtifacts} from '../harness/source-sync.js';
 import {withExecutionEvidence} from '../harness/execution-evidence.js';
+import {StateManager} from '../state/manager.js';
+import {buildRuntimeStateArtifactsFromSnapshot,createInitialRuntimeState,loadRuntimeStateSnapshot,runtimeProjectionWrites} from '../state/runtime-state-store.js';
+import {commitAtomicFileSet} from '../utils/atomic-file-set.js';
 
 const fetchWithProxyMock = vi.hoisted(() => vi.fn());
 
@@ -1050,6 +1053,141 @@ describe("guardedPiNonStreaming", () => {
     } finally {
       evictAgentCache("thinking-fallback-ds");
       evictAgentCache("thinking-fallback-openai");
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers STATE_PROJECTION_GAP from an unbound workspace-default session and binds to longform-novel", async () => {
+    const root = await mkdtemp(join(tmpdir(), "inkos-unbound-gap-e2e-"));
+    const bookId = "bodyshop2047";
+    const state = new StateManager(root);
+    const bookDir = state.bookDir(bookId);
+    const transitions: string[] = [];
+    let mainCalls = 0;
+    const seenToolSets: string[][] = [];
+    let gapErrorText = "";
+    const client = createLLMClient({
+      provider: "openai", service: "custom", configSource: "studio",
+      baseUrl: model.baseUrl, model: model.id, apiKey: "fixture",
+      apiFormat: "chat", stream: false, thinkingBudget: 0,
+    });
+    const pipeline = new PipelineRunner({ client, model: model.id, projectRoot: root });
+    const reply = (name: string, args: unknown, id: string) => new Response(JSON.stringify({
+      choices: [{ finish_reason: "tool_calls", message: { tool_calls: [{ id, type: "function", function: { name, arguments: JSON.stringify(args) } }] } }],
+    }));
+    try {
+      await saveWorkManifest(root, createWorkManifest({ id: bookId, title: "BodyShop2047", profileId: "longform-novel", language: "en" }));
+      const now = new Date().toISOString();
+      await state.saveBookConfig(bookId, {
+        id: bookId, title: "BodyShop2047", genre: "sci-fi", platform: "other", status: "active",
+        language: "en", targetChapters: 20, chapterWordCount: 1000, createdAt: now, updatedAt: now,
+      });
+      await mkdir(join(bookDir, "chapters"), { recursive: true });
+      const initial = await createInitialRuntimeState({ bookDir, language: "en" });
+      await state.snapshotState(bookId, 0);
+      const ch1 = buildRuntimeStateArtifactsFromSnapshot({
+        snapshot: initial, language: "en",
+        delta: {
+          chapter: 1, factOps: { upsert: [{ subject: "form", predicate: "supervisor", object: "blank" }], expire: [] },
+          hookOps: { upsert: [], mention: [], resolve: [], defer: [] }, newHookCandidates: [],
+          chapterSummary: { chapter: 1, title: "Arrival", characters: "Lynn", events: "Starts work.", stateChanges: "", hookActivity: "", mood: "tense", chapterType: "opening" },
+        },
+      });
+      await commitAtomicFileSet({
+        rootDir: bookDir,
+        writes: [
+          { relativePath: "chapters/0001_Arrival.md", content: "# Chapter 1 Arrival\n\nLynn arrived at the office.\n" },
+          { relativePath: "chapters/0002_Cubicle_5.md", content: "# Chapter 2 Cubicle 5\n\nLynn found Jane Paxton in the archive and filled the supervisor field.\n" },
+          {
+            relativePath: "chapters/index.json",
+            content: JSON.stringify([
+              { number: 1, title: "Arrival", wordCount: 5, createdAt: now, updatedAt: now, provenance: "generated", observations: [] },
+              {
+                number: 2, title: "Cubicle 5", wordCount: 12, createdAt: now, updatedAt: now, provenance: "generated",
+                observations: [{ code: "state-reconciliation:fact-0", category: "execution", assessment: "issue", summary: "Expire blank supervisor.", evidence: [] }],
+                pendingStateProjection: { status: "degraded", lastAppliedChapter: 1, missingStages: ["state-projection"], code: "STATE_PROJECTION_UNRESOLVED" },
+              },
+            ], null, 2),
+          },
+          ...["story/book_rules.md", "story/outline/story_frame.md", "story/outline/volume_map.md"].map((relativePath) => ({ relativePath, content: "BodyShop2047" })),
+          { relativePath: "story/book_rules.json", content: JSON.stringify({ version: "2", prohibitions: [], enableFullCastTracking: false, allowedDeviations: [] }) },
+          ...runtimeProjectionWrites("story/snapshots/1", ch1),
+          ...runtimeProjectionWrites("story/snapshots/2", ch1),
+          ...runtimeProjectionWrites("story", ch1),
+        ],
+      });
+      await syncWorkSourceArtifacts({ projectRoot: root, workId: bookId, accept: true });
+
+      fetchWithProxyMock.mockImplementation(async (_url: string, init: RequestInit) => {
+        const body = JSON.parse(String(init.body));
+        const names: string[] = body.tools.map((t: any) => t.function.name);
+        if (names.includes("finish_turn")) {
+          mainCalls++;
+          seenToolSets.push(names);
+          if (mainCalls === 1) {
+            expect(names).toContain("adaptation__write_chapters");
+            expect(names).toContain("adaptation__resync_chapter_state");
+            return reply("adaptation__write_chapters", { bookId, startChapterNumber: 3, instruction: "Write chapter 3." }, "main-1");
+          }
+          if (mainCalls === 2) {
+            const lastTool = body.messages.findLast((m: any) => m.role === "tool");
+            gapErrorText = String(lastTool?.content ?? "");
+            expect(JSON.parse(gapErrorText)).toMatchObject({
+              status: "error",
+              code: "STATE_PROJECTION_GAP",
+              recovery: { action: "adaptation__resync_chapter_state", workId: bookId, parameters: { bookId, chapterNumber: 2 } },
+            });
+            return reply("adaptation__resync_chapter_state", { bookId, chapterNumber: 2 }, "main-2");
+          }
+          const lastToolMsg = body.messages.findLast((m: any) => m.role === "tool");
+          if (String(lastToolMsg?.content ?? "").includes('"status":"error"')) {
+            throw new Error(`TOOL ERROR: ${String(lastToolMsg?.content)}`);
+          }
+          expect(names).toContain("longform__write_chapters");
+          expect(names).toContain("longform__write_truth_file");
+          expect(names).toContain("longform__resync_chapter_state");
+          return finishResponse("delivered", "Resynced chapter 2 and bound the session to bodyshop2047.");
+        }
+        if (names.includes("submit_runtime_state_delta")) {
+          return reply("submit_runtime_state_delta", {
+            postSettlement: "Updated supervisor field.",
+            title: "Cubicle 5", characters: "Lynn", events: "Filled supervisor field.",
+            stateChanges: "Supervisor filled.", hookActivity: "", mood: "focused", chapterType: "investigation",
+            changeIds: [],
+          }, "settle-1");
+        }
+        if (names.includes("submit_state_validation")) {
+          return reply("submit_state_validation", { correctionIds: [], observations: "" }, "validate-1");
+        }
+        if (names.includes("submit_chapter_review")) {
+          return reply("submit_chapter_review", { summary: "Clean.", observationCodes: [] }, "audit-1");
+        }
+        if (names.includes("identify_requested_chapter_prose")) {
+          return reply("identify_requested_chapter_prose", { authorQuote: "", ranges: [] }, "scope-1");
+        }
+        if (names.includes("submit_memory_selection")) {
+          return reply("submit_memory_selection", { selectedIds: [] }, "mem-1");
+        }
+        throw new Error(`Unexpected worker tools: ${names.join(", ")}`);
+      });
+
+      const result = await runAgentSession({
+        projectRoot: root, sessionId: "unbound-gap-session",
+        bookId: null, workId: null, profileId: "workspace-default", sessionKind: "chat",
+        language: "en", model, apiKey: "fixture", stream: false, pipeline,
+        onWorkTransition: (session) => { transitions.push(session.workId!); },
+      }, "Resync chapter 2 if needed and prepare bodyshop2047 for chapter 3.");
+
+      expect(result.errorMessage).toBeUndefined();
+      expect(result).toMatchObject({ workId: bookId, profileId: "longform-novel", completion: { status: "delivered" } });
+      expect(transitions).toEqual([bookId]);
+      expect(seenToolSets).toHaveLength(3);
+      expect((await loadBookSession(root, "unbound-gap-session"))?.workId).toBe(bookId);
+      expect((await loadRuntimeStateSnapshot(bookDir)).manifest.lastAppliedChapter).toBe(2);
+      const updatedIndex = await state.loadChapterIndex(bookId);
+      expect(updatedIndex.find((ch) => ch.number === 2)?.pendingStateProjection).toBeUndefined();
+    } finally {
+      evictAgentCache("unbound-gap-session");
       await rm(root, { recursive: true, force: true });
     }
   });

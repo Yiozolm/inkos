@@ -9,6 +9,7 @@ import { assertSafeBookId, deriveBookIdFromTitle } from "../../utils/book-id.js"
 import { mergeActivatedSkillGuidance } from "../../skills/activations.js";
 import { runAsWorkflowTrajectory } from "../../llm/agent-trajectory.js";
 import {StateManager} from "../../state/manager.js";
+import { projectionRecovery } from "../../pipeline/chapter-projection-replay.js";
 import type {WorkManifest} from "../contracts.js";
 import type {BookConfig} from "../../models/book.js";
 
@@ -215,7 +216,11 @@ export function createWriteChaptersTool(
           status:checked.some(result=>result.delivery!.status==="needs_revision")?"needs_revision":"checks_passed",
           chapters:checked.map(result=>({chapterNumber:result.chapterNumber,...result.delivery})),
         }:undefined;
-        return textResult(`Completed ${results.length} chapter(s) for "${bookId}".`, {
+        const firstPending = results.find((result) => result.pendingStateProjection);
+        const summaryText = firstPending
+          ? `Saved ${results.length} chapter(s) for "${bookId}", but chapter ${firstPending.chapterNumber} state projection is degraded (${firstPending.pendingStateProjection!.code}). Run resync_chapter_state for chapter ${firstPending.chapterNumber} before writing further chapters.`
+          : `Completed ${results.length} chapter(s) for "${bookId}".`;
+        return textResult(summaryText, {
           kind: results.length === 1 ? "chapter_written" : "chapters_written",
           workId: bookId,
           bookId,
@@ -226,6 +231,10 @@ export function createWriteChaptersTool(
           reviewedChapters: results.flatMap(result=>!result.review.unavailable&&result.review.reviewedContentHash
             ?[{chapterNumber:result.chapterNumber,contentHash:result.review.reviewedContentHash}]:[]),
           ...(delivery?{delivery}:{}),
+          ...(firstPending ? {
+            pendingStateProjection: firstPending.pendingStateProjection,
+            recovery: projectionRecovery(bookId, firstPending.chapterNumber),
+          } : {}),
           observations,
           skillIds: skills.map((skill) => skill.skill.id),
           ...(results.length === 1 && first
@@ -298,8 +307,11 @@ export function createReviseChapterTool(
           options,
           () => pipeline.reviseDraft(bookId, params.chapterNumber, mode, params.instruction,{targetText:params.targetText}),
         );
+        const revisionSummary = result.pendingStateProjection
+          ? `${result.changed ? `Revised chapter ${result.chapterNumber}` : `Chapter ${result.chapterNumber} was unchanged`}, but state projection is pending (${result.pendingStateProjection.code}). Run resync_chapter_state for chapter ${result.chapterNumber} before continuing.`
+          : result.changed ? `Revised chapter ${result.chapterNumber}.` : `Chapter ${result.chapterNumber} was unchanged.`;
         return textResult(
-          result.changed ? `Revised chapter ${result.chapterNumber}.` : `Chapter ${result.chapterNumber} was unchanged.`,
+          revisionSummary,
           {
             kind: "chapter_revision",
             workId: bookId,
@@ -310,6 +322,10 @@ export function createReviseChapterTool(
             changed: result.changed,
             changedRegion:result.changedRegion,
             ...(result.editPermission ? {editPermission:result.editPermission} : {}),
+            ...(result.pendingStateProjection ? {
+              pendingStateProjection: result.pendingStateProjection,
+              recovery: projectionRecovery(bookId, result.chapterNumber),
+            } : {}),
             observations: result.observations,
             reviewedChapters:result.reviewedContentHash?[{chapterNumber:result.chapterNumber,contentHash:result.reviewedContentHash}]:[],
             ...(result.delivery?{delivery:result.delivery}:{}),

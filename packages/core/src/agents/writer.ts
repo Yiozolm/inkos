@@ -61,6 +61,7 @@ export interface SettleChapterStateInput {
   readonly chapterIntent: string;
   readonly contextPackage: ContextPackage;
   readonly validationFeedback?: string;
+  readonly previousDelta?: RuntimeStateDelta;
 }
 
 export interface TokenUsage {
@@ -284,6 +285,7 @@ export class WriterAgent extends BaseAgent {
       chapterIntent: input.chapterIntent,
       contextPackage: input.contextPackage,
       validationFeedback: input.validationFeedback,
+      previousDelta: input.previousDelta,
       baselineSnapshot: runtimeSnapshot,
       allowNewHooks: input.allowNewHooks,
     });
@@ -323,6 +325,7 @@ export class WriterAgent extends BaseAgent {
     readonly chapterIntent: string;
     readonly contextPackage: ContextPackage;
     readonly validationFeedback?: string;
+    readonly previousDelta?: RuntimeStateDelta;
     readonly baselineSnapshot: RuntimeStateSnapshot;
     readonly allowNewHooks?: boolean;
   }): Promise<{
@@ -345,6 +348,17 @@ export class WriterAgent extends BaseAgent {
       params.contextPackage,
       resolvedLang,
     );
+    const activeFacts = params.baselineSnapshot.currentState.facts.filter(
+      (fact) => fact.validUntilChapter === null || fact.validUntilChapter >= params.chapterNumber,
+    );
+    const historicalFacts = params.baselineSnapshot.currentState.facts.filter(
+      (fact) => fact.validUntilChapter !== null && fact.validUntilChapter < params.chapterNumber,
+    );
+    const previousDeltaBlock = params.previousDelta
+      ? (resolvedLang === "en"
+          ? `\n\n## Previous proposed delta (reconcile against baseline and chapter body)\nThe previous attempt failed state validation for the discrepancies listed above. Re-record every accurate change from this delta that is supported by the chapter body, and fix every flagged discrepancy (including calling expire_chapter_fact with exact subject and predicate from activeFacts when an active baseline fact is superseded).\n${JSON.stringify(params.previousDelta)}`
+          : `\n\n## 上一次提交的状态变更（请基于同一基线与本章正文修订）\n上一次状态结算因上方列出的对账差异未通过校验。请用工具重新记录其中仍与本章正文相符的准确变更，并修正每一条指出的差异（若某条 activeFacts 基线事实已被本章推翻或完成，请用其精确的 subject 与 predicate 调用 expire_chapter_fact）。\n${JSON.stringify(params.previousDelta)}`)
+      : "";
     const userPrompt = buildSettlerUserPrompt({
       chapterNumber: params.chapterNumber,
       title: params.title,
@@ -352,9 +366,9 @@ export class WriterAgent extends BaseAgent {
       governedControlBlock,
       validationFeedback: params.validationFeedback,
       language: resolvedLang,
-    }) + `\n\n## Settlement baseline\nApply the delta to this exact baseline. Existing hook operations may name only its hook IDs. Later projections in retrieved context are references, not the baseline to be mutated.\n${JSON.stringify({ chapter: params.baselineSnapshot.manifest.lastAppliedChapter, currentState: params.baselineSnapshot.currentState, hooks: params.baselineSnapshot.hooks, allowNewHooks: params.allowNewHooks ?? true })}`;
+    }) + previousDeltaBlock + `\n\n## Settlement baseline\nApply the delta to this exact baseline. Existing hook operations may name only its hook IDs. expire_chapter_fact must match an entry in activeFacts using its exact subject and predicate (and object if supplied). Later projections in retrieved context are references, not the baseline to be mutated.\n${JSON.stringify({ chapter: params.baselineSnapshot.manifest.lastAppliedChapter, activeFacts, historicalFacts, hooks: params.baselineSnapshot.hooks, allowNewHooks: params.allowNewHooks ?? true })}`;
     const knownHookIds = new Set(params.baselineSnapshot.hooks.hooks.map((hook) => hook.hookId));
-    const settlement = createSettlementTools(knownHookIds, params.allowNewHooks ?? true);
+    const settlement = createSettlementTools(knownHookIds, params.allowNewHooks ?? true, activeFacts);
     let changes!: ReturnType<typeof settlement.selectedChanges>;
     const { result, usage } = await this.submitStructured(
       [

@@ -1,5 +1,6 @@
 import {expect,it,vi} from 'vitest';
 import {validateChapterTruthPersistence} from '../pipeline/chapter-truth-validation.js';
+import {createSettlementTools} from '../agents/settler-tool.js';
 import type {WriteChapterOutput} from '../agents/writer.js';
 import type {ValidationResult} from '../agents/state-validator.js';
 import {StateValidatorAgent} from '../agents/state-validator.js';
@@ -11,6 +12,7 @@ import {withExecutionEvidence} from '../harness/execution-evidence.js';
 import {createWorkManifest} from '../harness/work-store.js';
 import {prepareWorkerMessages} from '../agents/base.js';
 import {applyRuntimeStateDelta, type RuntimeStateSnapshot} from '../state/state-reducer.js';
+import type {RuntimeStateDelta} from '../models/runtime-state.js';
 import {renderCurrentStateProjection,renderHooksProjection} from '../state/state-projections.js';
 
 it('binds reconciliation to proposed records and rechecks the repaired snapshot against the same baseline',async()=>{
@@ -100,3 +102,48 @@ it('checks an unchanged projection against new chapter facts and requires a conc
     expect(JSON.parse(requests[1].messages.find(m=>m.role==='tool')!.content)).toMatchObject({code:'STATE_RECONCILIATION_REASON_REQUIRED'});
   }finally{server.closeAllConnections();await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));}
 },15000);
+
+it('rejects unmatched expire_chapter_fact selectors with exact active baseline candidates',async()=>{
+  const settlement=createSettlementTools(new Set(),true,[
+    {subject:'入职核实表',predicate:'前主管联系人一栏',object:'空白'},
+    {subject:'林恩',predicate:'工位',object:'第5格'},
+  ]);
+  const expire=settlement.tools.find(tool=>tool.name==='expire_chapter_fact')!;
+  await expect(expire.execute('miss',{subject:'入职核实表',predicate:'前主管联系人'})).rejects.toMatchObject({
+    code:'STATE_FACT_SELECTOR_UNMATCHED',
+    candidates:[{subject:'入职核实表',predicate:'前主管联系人一栏',object:'空白'}],
+  });
+  const receipt=await expire.execute('hit',{subject:'入职核实表',predicate:'前主管联系人一栏',object:'空白'});
+  const {changeId}=receipt.details as {changeId:number};
+  expect(settlement.selectedChanges([changeId]).factOps.expire).toEqual([
+    {subject:'入职核实表',predicate:'前主管联系人一栏',object:'空白'},
+  ]);
+});
+
+it('passes previousDelta and converges across a second reconciliation retry',async()=>{
+  const delta1:RuntimeStateDelta={chapter:9,factOps:{upsert:[{subject:'desk',predicate:'count',object:'wrong'}],expire:[]},hookOps:{upsert:[],mention:[],resolve:[],defer:[]},newHookCandidates:[]};
+  const delta2:RuntimeStateDelta={chapter:9,factOps:{upsert:[{subject:'desk',predicate:'count',object:'2 occupied'}],expire:[]},hookOps:{upsert:[],mention:[],resolve:[],defer:[]},newHookCandidates:[]};
+  const delta3:RuntimeStateDelta={chapter:9,factOps:{upsert:[{subject:'desk',predicate:'count',object:'2 occupied'}],expire:[{subject:'form',predicate:'supervisor_blank'}]},hookOps:{upsert:[],mention:[],resolve:[],defer:[]},newHookCandidates:[]};
+  const makeOutput=(delta:RuntimeStateDelta)=>({chapterNumber:9,title:'Cubicle 5',content:'Body',runtimeStateDelta:delta,updatedState:'s',updatedHooks:'h'} as unknown as WriteChapterOutput);
+  const validate=vi.fn<(...args:unknown[])=>Promise<ValidationResult>>()
+    .mockResolvedValueOnce({consistent:false,reconciliationRequired:true,observations:[{code:'state-reconciliation:fact-83',category:'execution',assessment:'issue',summary:'Fix desk count.',evidence:[]}]})
+    .mockResolvedValueOnce({consistent:false,reconciliationRequired:true,observations:[{code:'state-reconciliation:fact-96',category:'execution',assessment:'issue',summary:'Expire blank supervisor field.',evidence:[]}]})
+    .mockResolvedValueOnce({consistent:true,reconciliationRequired:false,observations:[]});
+  const settleChapterState=vi.fn()
+    .mockResolvedValueOnce(makeOutput(delta2))
+    .mockResolvedValueOnce(makeOutput(delta3));
+  const result=await validateChapterTruthPersistence({
+    writer:{settleChapterState},validator:{validate},book:{} as never,bookDir:'/unused',
+    chapterNumber:9,title:'Cubicle 5',content:'Body',persistenceOutput:makeOutput(delta1),
+    previousTruth:{oldState:'prev',oldHooks:'prev-hooks'},
+    reducedControlInput:{chapterIntent:'Settle',contextPackage:{chapter:9,selectedContext:[]}},
+    language:'en',logWarn:()=>{},
+  });
+  expect(settleChapterState).toHaveBeenCalledTimes(2);
+  expect(settleChapterState.mock.calls[0]![0]).toMatchObject({previousDelta:delta1});
+  expect(settleChapterState.mock.calls[0]![0].validationFeedback).toContain('fact-83');
+  expect(settleChapterState.mock.calls[1]![0]).toMatchObject({previousDelta:delta2});
+  expect(settleChapterState.mock.calls[1]![0].validationFeedback).toContain('fact-96');
+  expect(result.validation).toMatchObject({consistent:true,reconciliationRequired:false});
+  expect(result.persistenceOutput.runtimeStateDelta).toEqual(delta3);
+});

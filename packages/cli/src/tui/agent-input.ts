@@ -63,16 +63,21 @@ export async function processTuiAgentInput(params: {
         : `已切换到 Work「${selectedWork.title}」（${selectedWork.id}），Profile：${selectedWork.profileId}。`)
     : await resolveLocalWorkCommand(params.projectRoot, params.input, language);
   const currentKind = params.session.sessionKind ?? (currentBookId ? "book" : "chat");
+  const selectedIsLongform = selectedWork?.profileId === "longform-novel";
   const route = localWorkResponse
     ? {
         userMessage: params.input.trim(),
-        sessionKind: selectedWork ? "work" as const : currentKind,
+        sessionKind: selectedWork ? (selectedIsLongform ? "book" as const : "work" as const) : currentKind,
         actionSource: "slash" as const,
         localResponse: localWorkResponse,
-        ...(selectedWork ? { profileId: selectedWork.profileId, workId: selectedWork.id, detachBook: true } : {}),
+        ...(selectedWork ? { profileId: selectedWork.profileId, workId: selectedWork.id, detachBook: !selectedIsLongform } : {}),
       }
     : resolveTuiAgentRoute(params.input, params.session, currentBookId, language);
-  const resolvedBookId = route.detachBook ? null : currentBookId;
+  const resolvedBookId = selectedIsLongform && selectedWork
+    ? selectedWork.id
+    : route.detachBook
+      ? null
+      : currentBookId;
   const surfaceBinding = resolveSessionHarnessBinding({
     sessionKind: route.sessionKind,
     bookId: resolvedBookId,
@@ -156,7 +161,13 @@ export async function processTuiAgentInput(params: {
     route.userMessage,
   );
   const createdBookId = extractCreatedBookId(result.messages);
-  const activeBookId = createdBookId ?? resolvedBookId;
+  const boundWorkId = createdBookId ?? result.workId ?? harnessBinding.workId;
+  const boundProfileId = createdBookId ? "longform-novel" : result.profileId ?? harnessBinding.profileId;
+  const activeBookId = createdBookId
+    ?? (boundProfileId === "longform-novel" && boundWorkId ? boundWorkId : resolvedBookId);
+  const completedSessionKind: SessionKind = boundWorkId && route.sessionKind === "chat"
+    ? (boundProfileId === "longform-novel" ? "book" : "work")
+    : route.sessionKind;
   const proposedAction = extractProposedAction(result.messages);
   const failure = result.errorMessage ?? (result.completion?.status === "blocked" ? result.completion.message : undefined);
   const responseText = failure ?? (proposedAction
@@ -165,9 +176,9 @@ export async function processTuiAgentInput(params: {
 
   const completedSession = {
     ...nextSession,
-    sessionKind: route.sessionKind,
-    profileId: createdBookId ? "longform-novel" : result.profileId ?? harnessBinding.profileId,
-    workId: createdBookId ?? result.workId ?? harnessBinding.workId,
+    sessionKind: completedSessionKind,
+    profileId: boundProfileId,
+    workId: boundWorkId,
     ...(route.playMode ? { playMode: route.playMode } : {}),
     ...(activeBookId ? { activeBookId } : {}),
     ...(proposedAction ? { pendingProposedAction: proposedAction } : {}),

@@ -64,7 +64,7 @@ export function actionResultFacts(value: unknown): Record<string, unknown> {
   }
   if (data.delivery !== undefined) facts.delivery = deliveryFacts(data.delivery);
   if (data.artifacts !== undefined) facts.artifacts = artifactAddresses(data.artifacts);
-  for (const key of ["nextRead", "structure", "suggestedActions", "lineage", "measurements", "imageEvidence", "reviewedReferences", "changedRegion", "storyboardPrompts", "editPermission", "comparison", "revisionChanges", "includedSources", "rebuiltChapters", "reusedChapters", "fieldScope", "storyExcerpts"]) {
+  for (const key of ["nextRead", "structure", "suggestedActions", "lineage", "measurements", "imageEvidence", "reviewedReferences", "changedRegion", "storyboardPrompts", "editPermission", "comparison", "revisionChanges", "includedSources", "rebuiltChapters", "reusedChapters", "fieldScope", "storyExcerpts", "pendingStateProjection", "recovery"]) {
     if (data[key] !== undefined) facts[key] = data[key];
   }
   if (data.currentState && typeof data.currentState === "object") {

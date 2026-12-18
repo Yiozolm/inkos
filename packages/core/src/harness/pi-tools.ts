@@ -33,11 +33,28 @@ export function createCapabilityPiTools(
   options: CreateCapabilityPiToolsOptions,
 ): ReadonlyArray<AgentTool<TSchema, unknown>> {
   const failedReads = new Map<string, string[]>();
-  return options.registry.forProfile(options.profile).flatMap((capability) => (
+  const exposedEntries = options.registry.forProfile(options.profile).flatMap((capability) => (
     capability.actions
       .filter((action) => options.includeAction?.(capability.id, action) ?? true)
-      .map((action): AgentTool<TSchema, unknown> => ({
-      name: capabilityToolName(capability.id, action.id),
+      .map((action) => ({ capability, action, name: capabilityToolName(capability.id, action.id) }))
+  ));
+  const exposedToolNames = new Set(exposedEntries.map((entry) => entry.name));
+  const exposedByActionId = new Map<string, string[]>();
+  for (const entry of exposedEntries) {
+    const existing = exposedByActionId.get(entry.action.id);
+    if (existing) existing.push(entry.name);
+    else exposedByActionId.set(entry.action.id, [entry.name]);
+  }
+  const resolveRecovery = (recovery: unknown): unknown => {
+    if (!recovery || typeof recovery !== "object" || Array.isArray(recovery)) return recovery;
+    const record = recovery as Record<string, unknown>;
+    if (typeof record.action !== "string" || exposedToolNames.has(record.action)) return recovery;
+    const matches = exposedByActionId.get(capabilityActionId(record.action));
+    if (!matches || matches.length !== 1) return recovery;
+    return { ...record, action: matches[0] };
+  };
+  return exposedEntries.map(({ capability, action, name }): AgentTool<TSchema, unknown> => ({
+      name,
       label: action.title,
       description: action.description,
       parameters: action.parameters,
@@ -55,7 +72,10 @@ export function createCapabilityPiTools(
         } catch (error) {
           if (action.risk === "read") failedReads.set(retryKey, [...(failedReads.get(retryKey) ?? []), toolCallId]);
           if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
-          const failure = actionFailureFacts(error);
+          const rawFailure = actionFailureFacts(error);
+          const failure = rawFailure.recovery !== undefined
+            ? { ...rawFailure, recovery: resolveRecovery(rawFailure.recovery) }
+            : rawFailure;
           const { message: _message, ...metadata } = failure;
           if (failure?.code) throw Object.assign(new Error(JSON.stringify({
             status: "error", ...failure,
@@ -65,20 +85,23 @@ export function createCapabilityPiTools(
         const recoveredToolCallIds = failedReads.get(retryKey) ?? [];
         failedReads.delete(retryKey);
         await options.onResult?.(capability.id, action.id, result);
+        const resolvedData = result.data && typeof result.data === "object" && !Array.isArray(result.data) && "recovery" in result.data
+          ? { ...(result.data as Record<string, unknown>), recovery: resolveRecovery((result.data as Record<string, unknown>).recovery) }
+          : result.data;
+        const renderedResult = resolvedData === result.data ? result : { ...result, data: resolvedData };
         return {
-          content: [{ type: "text", text: renderActionResultForAgent(result) }, ...(result.images ?? [])],
+          content: [{ type: "text", text: renderActionResultForAgent(renderedResult) }, ...(result.images ?? [])],
           // Studio renders domain-owned result cards (proposed_action, play
           // scene, chapter revision, etc.). The harness ActionResult remains
           // authoritative in the Episode ledger; Pi events expose its domain
           // payload when one exists.
-          details: { ...((result.data && typeof result.data === "object") ? result.data : result),
+          details: { ...((resolvedData && typeof resolvedData === "object") ? resolvedData : renderedResult),
             ...(result.operationReceipts?.length?{operationReceipts:result.operationReceipts}:{}),
             displayText: result.content ?? result.summary, recoveredToolCallIds,
             hostExecution: { risk: action.risk, status: result.status, artifacts: result.artifacts } },
         };
       },
-      }))
-  ));
+      }));
 }
 
 export function capabilityToolName(capabilityId: string, actionId: string): string {

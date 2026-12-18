@@ -173,6 +173,7 @@ export interface WriteChaptersOptions {
 }
 
 export interface ReviseResult {
+  readonly pendingStateProjection?: ChapterMeta["pendingStateProjection"];
   readonly editPermission?: import('../agents/reviser.js').ReviseOutput['editPermission'];
   readonly reviewedContentHash?: string;
   readonly changedRegion?:ReturnType<typeof changedSourceRegion>;
@@ -1111,6 +1112,7 @@ export class PipelineRunner {
           originalValidation: stateValidation,
           authorityContext,
           previousProjection:baselineSnapshot,
+          previousDelta: settledRevision.runtimeStateDelta,
           language,
           logger: this.config.logger,
         });
@@ -1166,6 +1168,10 @@ export class PipelineRunner {
       const downstreamRevisionNotice = language === "en"
         ? `Chapter ${targetChapter} changed; re-review this downstream chapter for continuity.`
         : `第${targetChapter}章已重写，请重新检查本章与前文的连续性。`;
+      const targetPendingStateProjection: ChapterMeta["pendingStateProjection"] = isLatestChapter && settledRevision.runtimeStateApplied ? undefined : {
+        status:"degraded" as const, missingStages:["state-projection" as const], lastAppliedChapter:baselineChapter,
+        code:!isLatestChapter ? "STATE_PROJECTION_SOURCE_CHANGED" : stateValidation.failureCode ?? "STATE_PROJECTION_UNRESOLVED",
+      };
       const updatedIndex = index.map((ch) => {
         if (ch.number === targetChapter) {
           return {
@@ -1174,10 +1180,7 @@ export class PipelineRunner {
             updatedAt: new Date().toISOString(),
             observations: [...postRevisionObservations],
             provenance: "edited" as const,
-            pendingStateProjection: isLatestChapter && settledRevision.runtimeStateApplied ? undefined : {
-              status:"degraded" as const, missingStages:["state-projection" as const], lastAppliedChapter:baselineChapter,
-              code:!isLatestChapter ? "STATE_PROJECTION_SOURCE_CHANGED" : stateValidation.failureCode ?? "STATE_PROJECTION_UNRESOLVED",
-            },
+            pendingStateProjection: targetPendingStateProjection,
             lengthTelemetry,
             lengthSpec,
           };
@@ -1233,6 +1236,7 @@ export class PipelineRunner {
       await syncWorkSourceArtifacts({ projectRoot: this.config.projectRoot, workId: bookId, accept: true , acceptPaths: await changedWorkSourcePaths(this.config.projectRoot, bookId, sourceBefore) });
       await revisionCandidate.complete();
       return {
+        ...(targetPendingStateProjection ? { pendingStateProjection: targetPendingStateProjection } : {}),
         chapterNumber: targetChapter,
         wordCount: revisedCount,
         changed,
@@ -1622,7 +1626,7 @@ export class PipelineRunner {
           if (!validation.consistent || validation.reconciliationRequired) {
             const recovery = await reconcileChapterStateAfterReview({writer,validator,book,bookDir,chapterNumber:chapter.number,
               title:chapter.title,content,reducedControlInput:control,allowNewHooks:options.allowNewHooks,oldState,oldHooks,
-              originalValidation:validation,authorityContext:authority,previousProjection:baseline,language:book.language,logger:this.config.logger});
+              originalValidation:validation,authorityContext:authority,previousProjection:baseline,previousDelta:output.runtimeStateDelta,language:book.language,logger:this.config.logger});
             if (recovery.kind !== "reconciled") throw Object.assign(new Error("The chapter projection could not be reconciled."),{
               code:recovery.validation.failureCode ?? "STATE_PROJECTION_UNRESOLVED",observations:recovery.observations});
             output = recovery.output;

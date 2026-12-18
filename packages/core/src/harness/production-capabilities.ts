@@ -299,6 +299,10 @@ export function createProductionCapabilityRegistry(
         workerSkills: environment.workerSkills,
       })), writeAction(createWriteChaptersTool(environment.pipeline, null, {
         language: lang, activeSkills: environment.activeSkills, workerSkills: environment.workerSkills,
+      })), writeAction(createResyncChapterStateTool(environment.pipeline, null, {
+        language: lang,
+        defaultSkills: environment.profileSkills?.("longform-novel"),
+        activeSkills: environment.activeSkills,
       }))];
   registerToolCapability(registry, "longform", "Long-form creation", longformTools);
 
@@ -402,9 +406,16 @@ export function createProductionCapabilityRegistry(
   ];
   registerToolCapability(registry, "translation", "Translation", translationTools);
   registerToolCapability(registry, "adaptation", "Adaptation", [
-    ...(!environment.work ? [writeAction(createWriteChaptersTool(environment.pipeline, null, {
-      language: lang, activeSkills: environment.activeSkills, workerSkills: environment.workerSkills,
-    }))] : []),
+    ...(!environment.work ? [
+      writeAction(createWriteChaptersTool(environment.pipeline, null, {
+        language: lang, activeSkills: environment.activeSkills, workerSkills: environment.workerSkills,
+      })),
+      writeAction(createResyncChapterStateTool(environment.pipeline, null, {
+        language: lang,
+        defaultSkills: environment.profileSkills?.("longform-novel"),
+        activeSkills: environment.activeSkills,
+      })),
+    ] : []),
     confirmedAction(createFanficBookTool(environment.pipeline, environment.projectRoot, {
       defaultSkills: mergeActivatedSkillGuidance(
         environment.profileSkills?.("longform-novel") ?? [],

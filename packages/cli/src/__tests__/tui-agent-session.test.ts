@@ -408,4 +408,59 @@ describe("tui agent session bridge", () => {
     const persisted = await loadProjectSession(projectRoot);
     expect(persisted.activeBookId).toBe("night-harbor");
   });
+
+  it("promotes an unbound chat session to the bound longform book after a recovered write or resync", async () => {
+    runAgentSessionMock.mockResolvedValue({
+      responseText: "已重算第9章状态并续写第10章。",
+      profileId: "longform-novel",
+      workId: "bodyshop2047",
+      messages: [
+        { role: "toolResult", details: { kind: "chapter_state_resynced", workId: "bodyshop2047", bookId: "bodyshop2047", chapterNumber: 9 } },
+        { role: "assistant", content: "已重算第9章状态并续写第10章。" },
+      ],
+    });
+    const { processTuiAgentInput } = await import("../tui/agent-input.js");
+
+    const result = await processTuiAgentInput({
+      projectRoot,
+      input: "重算 bodyshop2047 第9章状态并写第10章",
+      session: createProjectSession(projectRoot),
+    });
+
+    expect(result.session).toMatchObject({
+      sessionKind: "book",
+      profileId: "longform-novel",
+      workId: "bodyshop2047",
+      activeBookId: "bodyshop2047",
+    });
+    const persisted = await loadProjectSession(projectRoot);
+    expect(persisted).toMatchObject({
+      sessionKind: "book",
+      profileId: "longform-novel",
+      workId: "bodyshop2047",
+      activeBookId: "bodyshop2047",
+    });
+  });
+
+  it("binds a longform Work with /use as an active book session", async () => {
+    await saveWorkManifest(projectRoot, createWorkManifest({
+      id: "bodyshop2047",
+      title: "BodyShop2047",
+      profileId: "longform-novel",
+      language: "zh",
+    }));
+    const { processTuiAgentInput } = await import("../tui/agent-input.js");
+    const selected = await processTuiAgentInput({
+      projectRoot,
+      input: "/use bodyshop2047",
+      session: createProjectSession(projectRoot),
+    });
+    expect(selected.session).toMatchObject({
+      sessionKind: "book",
+      profileId: "longform-novel",
+      workId: "bodyshop2047",
+      activeBookId: "bodyshop2047",
+    });
+    expect(runAgentSessionMock).not.toHaveBeenCalled();
+  });
 });
