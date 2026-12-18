@@ -351,9 +351,6 @@ export class WriterAgent extends BaseAgent {
     const activeFacts = params.baselineSnapshot.currentState.facts.filter(
       (fact) => fact.validUntilChapter === null || fact.validUntilChapter >= params.chapterNumber,
     );
-    const historicalFacts = params.baselineSnapshot.currentState.facts.filter(
-      (fact) => fact.validUntilChapter !== null && fact.validUntilChapter < params.chapterNumber,
-    );
     const previousDeltaBlock = params.previousDelta
       ? (resolvedLang === "en"
           ? `\n\n## Previous proposed delta (reconcile against baseline and chapter body)\nThe previous attempt failed state validation for the discrepancies listed above. Re-record every accurate change from this delta that is supported by the chapter body, and fix every flagged discrepancy (including calling expire_chapter_fact with exact subject and predicate from activeFacts when an active baseline fact is superseded).\n${JSON.stringify(params.previousDelta)}`
@@ -366,7 +363,7 @@ export class WriterAgent extends BaseAgent {
       governedControlBlock,
       validationFeedback: params.validationFeedback,
       language: resolvedLang,
-    }) + previousDeltaBlock + `\n\n## Settlement baseline\nApply the delta to this exact baseline. Existing hook operations may name only its hook IDs. expire_chapter_fact must match an entry in activeFacts using its exact subject and predicate (and object if supplied). Later projections in retrieved context are references, not the baseline to be mutated.\n${JSON.stringify({ chapter: params.baselineSnapshot.manifest.lastAppliedChapter, activeFacts, historicalFacts, hooks: params.baselineSnapshot.hooks, allowNewHooks: params.allowNewHooks ?? true })}`;
+    }) + previousDeltaBlock + `\n\n## Settlement baseline\nApply the delta to this exact baseline. Existing hook operations may name only its hook IDs. expire_chapter_fact must match an entry in activeFacts using its exact subject and predicate (and object if supplied). Later projections in retrieved context are references, not the baseline to be mutated.\n${JSON.stringify({ chapter: params.baselineSnapshot.manifest.lastAppliedChapter, activeFacts, hooks: params.baselineSnapshot.hooks, allowNewHooks: params.allowNewHooks ?? true })}`;
     const knownHookIds = new Set(params.baselineSnapshot.hooks.hooks.map((hook) => hook.hookId));
     const settlement = createSettlementTools(knownHookIds, params.allowNewHooks ?? true, activeFacts);
     let changes!: ReturnType<typeof settlement.selectedChanges>;
@@ -390,7 +387,7 @@ export class WriterAgent extends BaseAgent {
           return value;
         },
       },
-      {maxTokens: Math.min(16384, this.ctx.client.defaults.maxTokens),professionalGuidance:false},
+      {maxTokens: Math.min(8192, this.ctx.client.defaults.maxTokens),professionalGuidance:false},
     );
     const runtimeStateDelta = RuntimeStateDeltaSchema.parse({
       chapter: params.chapterNumber,
@@ -538,26 +535,31 @@ ${trimmed}
   }
 
   private buildSettlerGovernedControlBlock(
-    chapterIntent: string,
+    _chapterIntent: string,
     contextPackage: ContextPackage,
     language: "zh" | "en",
   ): string {
-    const selectedContext = renderNarrativeSelectedContext(contextPackage.selectedContext, language)
+    // State projection only projects explicit facts from the chapter body onto
+    // the exact Settlement baseline. Keep canonical rule/canon constraints and
+    // drop duplicate current_state/pending_hooks, outlines, role cards, and
+    // planning/style instructions that inflate context and leak non-events.
+    const SETTLER_CANON_SOURCES = new Set([
+      "story/book_rules.md",
+      "story/parent_canon.md",
+      "story/fanfic_canon.md",
+    ]);
+    const canonicalEntries = contextPackage.selectedContext.filter((entry) =>
+      SETTLER_CANON_SOURCES.has(entry.source),
+    );
+    if (canonicalEntries.length === 0) return "";
+    const selectedContext = renderNarrativeSelectedContext(canonicalEntries, language)
       .replace(/^### /gm, "- ");
 
     if (language === "en") {
-      return `\n## Chapter Control Inputs
-${chapterIntent}
-
-### Selected Context
-${selectedContext || "- none"}\n`;
+      return `\n## Canonical Constraints\n${selectedContext}\n`;
     }
 
-    return `\n## 本章控制输入
-${chapterIntent}
-
-### 已选上下文
-${selectedContext || "- none"}\n`;
+    return `\n## 规范与正典约束\n${selectedContext}\n`;
   }
 
   private buildLengthRequirementBlock(lengthSpec: LengthSpec, language: "zh" | "en"): string {

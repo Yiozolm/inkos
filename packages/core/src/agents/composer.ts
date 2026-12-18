@@ -178,9 +178,12 @@ async function applyContextBudgetIfNeeded(params: {
   }
 
   const availableInputTokens = budget.contextWindowTokens - Math.max(0, budget.reservedOutputTokens);
+  const targetInputTokens = availableInputTokens >= 16_384
+    ? Math.floor(availableInputTokens * 0.65)
+    : availableInputTokens;
   const selectedContext = params.contextPackage.selectedContext;
   const totalTokens = estimateSelectedContextTokens(selectedContext);
-  if (totalTokens <= availableInputTokens) {
+  if (totalTokens <= targetInputTokens) {
     return { contextPackage: params.contextPackage, notes: [] };
   }
 
@@ -221,7 +224,8 @@ async function applyContextBudgetIfNeeded(params: {
     );
   }
 
-  const compileBudget = Math.max(1, availableInputTokens - protectedTokens);
+  const effectiveCeiling = Math.max(targetInputTokens, Math.min(availableInputTokens, protectedTokens + 256));
+  const compileBudget = Math.max(1, effectiveCeiling - protectedTokens);
   const compressibleTokens = estimateSelectedContextTokens(compressibleEntries);
   params.onContextCompression?.({
     category: "story_context",
@@ -361,10 +365,27 @@ export class ComposerAgent extends BaseAgent {
       (request) => this.selectMemoryCandidates(request),
       input.checkpointChapter,
     );
-    return ContextPackageSchema.parse({
+    const rawPackage = ContextPackageSchema.parse({
       chapter: input.chapterNumber,
       selectedContext: selected.entries,
     });
+    if (budget && !complete) {
+      const available = budget.contextWindowTokens - Math.max(0, budget.reservedOutputTokens);
+      const protectedEntries = rawPackage.selectedContext.filter((entry) => isProtectedContextSource(entry));
+      const compressibleEntries = rawPackage.selectedContext.filter((entry) => !isProtectedContextSource(entry));
+      if (compressibleEntries.length > 0 && estimateSelectedContextTokens(protectedEntries) < available) {
+        const budgeted = await applyContextBudgetIfNeeded({
+          contextPackage: rawPackage,
+          chapterNumber: input.chapterNumber,
+          goal: input.goal,
+          language: input.language,
+          contextBudget: budget,
+          compiler: (request) => this.compileCompressibleContext(request),
+        });
+        return budgeted.contextPackage;
+      }
+    }
+    return rawPackage;
   }
 
   private async completeContextWithinBudget(

@@ -4,6 +4,12 @@ import { join } from "node:path";
 import {createHash} from 'node:crypto';
 import {estimatePiContextTokens} from '../llm/provider.js';
 import {adaptRestoredAgentMessagesForModel} from '../interaction/session-transcript-restore.js';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { createLLMClient } from '../llm/provider.js';
+import { runWorkerAgentTool } from '../agent/worker-agent.js';
+import { Type } from '@sinclair/typebox';
+import { createCurrentArtifact } from '../harness/artifact-revisions.js';
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ContextSourceRegistry,
@@ -238,4 +244,141 @@ describe("context assembly mini-flow", () => {
     expect(history).toBe("");
     expect(uncompressed.at(-1)).toEqual(smallResult);
   });
+
+  it("excludes recovery checkpoint snapshots from current_work_context and retries compaction when summary overshoots", async () => {
+    const root = await mkdtemp(join(tmpdir(), "inkos-context-snapshots-"));
+    roots.push(root);
+    const profile = createBuiltInWorkProfileRegistry().require("longform-novel");
+    const now = new Date().toISOString();
+    const work = {
+      ...createWorkManifest({ id: "novel", title: "Novel", profileId: profile.id, language: "zh", now }),
+      artifacts: [
+        createCurrentArtifact({ artifactId: "book-json", artifactKind: "file", path: "source/book.json", content: '{"id":"novel"}', contentType: "application/json", createdAt: now }),
+        createCurrentArtifact({ artifactId: "ch-1", artifactKind: "chapter", path: "source/chapters/0001_a.md", content: "# 1", contentType: "text/markdown", createdAt: now }),
+        createCurrentArtifact({ artifactId: "snap-1", artifactKind: "file", path: "source/story/snapshots/1/state/current_state.json", content: "{}", contentType: "application/json", createdAt: now }),
+        createCurrentArtifact({ artifactId: "snap-2", artifactKind: "file", path: "source/story/snapshots/2/state/current_state.json", content: "{}", contentType: "application/json", createdAt: now }),
+      ],
+    };
+    await saveWorkManifest(root, work);
+
+    let compactorCalls = 0;
+    const transform = createHarnessContextTransform({
+      projectRoot: root,
+      work,
+      profile,
+      budgetTokens: 450,
+      conversationCompactor: async (request) => {
+        compactorCalls++;
+        if (compactorCalls === 1) return "Oversized summary line. ".repeat(120);
+        expect(request.maxTokens).toBeLessThan(200);
+        return "Compact summary.";
+      },
+    });
+
+    const user = { role: "user", content: "Continue chapter 10.", timestamp: 10 };
+    const result = await transform([
+      { role: "user", content: "Old turn ".repeat(150), timestamp: 1 },
+      { role: "assistant", content: [{ type: "text", text: "Old reply ".repeat(150) }], timestamp: 2 },
+      user,
+      { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "longform__revise_chapter", arguments: { chapterNumber: 9 } }], timestamp: 11 },
+      { role: "toolResult", toolCallId: "t1", toolName: "longform__revise_chapter", content: [{ type: "text", text: "Error detail ".repeat(80) }], isError: true, timestamp: 12 },
+    ] as never);
+
+    const workCtx = result.find((m) => m.role === "user" && typeof m.content === "string" && m.content.startsWith("<current_work_context>")) as { content: string };
+    expect(workCtx.content).toContain('"omittedRecoveryCheckpoints":2');
+    expect(workCtx.content).not.toContain("story/snapshots/");
+    expect(workCtx.content).toContain("source/chapters/0001_a.md");
+    expect(compactorCalls).toBe(2);
+    expect(JSON.stringify(result)).toContain("Compact summary.");
+  });
+
+  it("compacts prior worker thinking blocks and clamps output budget across multi-turn supporting tool loops", async () => {
+    const requests: Array<{ max_tokens?: number; messages: Array<{ role: string; reasoning_content?: string; content?: unknown }> }> = [];
+    const server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      requests.push(body);
+      const turn = requests.length;
+      const response = turn === 1
+        ? {
+            choices: [{
+              finish_reason: "tool_calls",
+              message: {
+                role: "assistant",
+                reasoning_content: "Deep thinking ".repeat(600),
+                tool_calls: [{ id: "step-1", type: "function", function: { name: "record_item", arguments: JSON.stringify({ text: "fact-1" }) } }],
+              },
+            }],
+          }
+        : turn === 2
+          ? {
+              choices: [{
+                finish_reason: "tool_calls",
+                message: {
+                  role: "assistant",
+                  reasoning_content: "Second turn thought",
+                  tool_calls: [{ id: "step-2", type: "function", function: { name: "record_item", arguments: JSON.stringify({ text: "fact-2" }) } }],
+                },
+              }],
+            }
+          : {
+              choices: [{
+                finish_reason: "tool_calls",
+                message: {
+                  role: "assistant",
+                  reasoning_content: "Finalizing",
+                  tool_calls: [{ id: "final", type: "function", function: { name: "submit_done", arguments: JSON.stringify({ ok: true }) } }],
+                },
+              }],
+            };
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(response));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const client = createLLMClient({
+        service: "custom", provider: "openai", configSource: "studio",
+        model: "deepseek-flash", apiKey: "fixture",
+        baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
+        apiFormat: "chat", stream: false, thinkingBudget: 0,
+      });
+      const boundedClient = {
+        ...client,
+        _piModel: { ...client._piModel!, contextWindow: 4000, maxTokens: 3000, reasoning: true },
+      };
+      const result = await runWorkerAgentTool(
+        boundedClient,
+        "deepseek-flash",
+        [{ role: "user", content: `Record two items and submit.\n${"Source passage context. ".repeat(260)}` }],
+        {
+          name: "submit_done",
+          label: "Submit",
+          description: "Finish.",
+          parameters: Type.Object({ ok: Type.Boolean() }),
+          maxTurns: 6,
+          supportingTools: [{
+            name: "record_item",
+            label: "Record",
+            description: "Record an item.",
+            parameters: Type.Object({ text: Type.String() }),
+            execute: async (_id, input) => ({ content: [{ type: "text", text: JSON.stringify({ ok: true, input }) }], details: input }),
+          }],
+        },
+        { maxTokens: 3000 },
+      );
+      expect(result).toEqual({ ok: true });
+      expect(requests).toHaveLength(3);
+      // Turn 3 must have compacted Turn 1's giant thinking block while keeping it non-empty for DeepSeek
+      const turn3FirstAssistant = requests[2]!.messages.find((m) => m.role === "assistant");
+      expect(turn3FirstAssistant?.reasoning_content).toBe("Prior turn reasoning compacted.");
+      // And clamped max_tokens to stay within the 4000-token window instead of failing
+      expect((requests[2]!.max_tokens ?? 0)).toBeLessThan(3000);
+      expect((requests[2]!.max_tokens ?? 0)).toBeGreaterThanOrEqual(1024);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+    }
+  }, 15000);
 });

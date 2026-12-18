@@ -12,6 +12,7 @@ import {
 } from "./context-compiler.js";
 import type { WorkManifest, WorkProfile, RequestDeliveryState } from "./contracts.js";
 import { loadWorkManifest } from "./work-store.js";
+import { registeredWorkSources } from "./source-sets.js";
 import {executionProgress} from './execution-progress.js';
 import {projectHistoricalReads} from '../interaction/read-observation.js';
 
@@ -44,6 +45,10 @@ export function createHarnessContextTransform(input: {
     async load(request) {
       const work = request.work;
       if (!work) return [];
+      const checkpointIds = new Set(
+        registeredWorkSources(work).filter((source) => source.recoveryCheckpoint).map((source) => source.artifactId),
+      );
+      const activeArtifacts = work.artifacts.filter((artifact) => !checkpointIds.has(artifact.id));
       return [{
         id: "work-identity",
         source: "current Work",
@@ -58,7 +63,8 @@ export function createHarnessContextTransform(input: {
           status: work.status,
           lineage: work.lineage,
           metadata: work.metadata,
-          artifacts: work.artifacts.map((artifact) => ({
+          ...(checkpointIds.size > 0 ? { omittedRecoveryCheckpoints: checkpointIds.size } : {}),
+          artifacts: activeArtifacts.map((artifact) => ({
             id: artifact.id,
             kind: artifact.kind,
             path: artifact.revisions.find(revision=>revision.id===artifact.currentRevisionId)?.path,
@@ -82,29 +88,16 @@ export function createHarnessContextTransform(input: {
     // closed tool exchanges, keeping their full evidence in the transcript.
     if (lastUserIndex >= 0 && estimateAgentMessages(protectedTail) > input.budgetTokens * 0.6
       && input.conversationCompactor && closedToolExchanges(protectedTail.slice(1))) {
-      let boundary=protectedTail.length;
-      for(let i=protectedTail.length-1;i>=1;i--){
-        if(protectedTail[i]?.role==='assistant'&&closedToolExchanges(protectedTail.slice(i))
-          &&estimateAgentMessages(protectedTail.slice(i))<input.budgetTokens*0.2)boundary=i;
-      }
-      // A just-returned image has not yet been seen by the conversational
-      // model. A text summary cannot replace that visual observation.
-      let latestImage=-1;
-      for(let i=protectedTail.length-1;i>=0;i--)if(imageCount(protectedTail[i]!)>0){latestImage=i;break;}
-      if(latestImage>0&&!protectedTail.slice(latestImage+1).some(message=>message.role==='assistant')){
-        for(let i=latestImage-1;i>=1;i--){
-          if(protectedTail[i]?.role==='assistant') {boundary=Math.min(boundary,i);break;}
-        }
-      }
-      historicalMessages = [...historicalMessages, ...protectedTail.slice(1,boundary)];
-      protectedTail = [messages[lastUserIndex]!,...protectedTail.slice(boundary)];
+      const split = splitCompactableTail(protectedTail, input.budgetTokens, 0.2);
+      historicalMessages = [...historicalMessages, ...split.extracted];
+      protectedTail = split.remaining;
     }
-    const tailTokens = estimateAgentMessages(protectedTail);
-    const workBudget = input.budgetTokens - tailTokens;
+    let tailTokens = estimateAgentMessages(protectedTail);
+    let workBudget = input.budgetTokens - tailTokens;
     if (workBudget <= 0) throw new ProtectedContextOverflowError(tailTokens, input.budgetTokens);
 
     const currentWork = input.work ? await loadWorkManifest(input.projectRoot, input.work.id) : null;
-    const compiled = await compileContext({
+    const runWorkCompile = (budgetTokens: number) => compileContext({
       recipe: { id: `${input.profile.id}-agent`, sourceIds: ["work-current","request-delivery"] },
       sources,
       request: {
@@ -115,9 +108,30 @@ export function createHarnessContextTransform(input: {
         intent: latestUserText(messages),
         signal,
       },
-      budgetTokens: workBudget,
+      budgetTokens,
       compiler: input.semanticCompiler,
     });
+    let compiled: Awaited<ReturnType<typeof compileContext>>;
+    try {
+      compiled = await runWorkCompile(workBudget);
+    } catch (error) {
+      if (error instanceof ProtectedContextOverflowError && lastUserIndex >= 0
+        && input.conversationCompactor && closedToolExchanges(protectedTail.slice(1))) {
+        const split = splitCompactableTail(protectedTail, input.budgetTokens, 0);
+        if (split.extracted.length > 0) {
+          historicalMessages = [...historicalMessages, ...split.extracted];
+          protectedTail = split.remaining;
+          tailTokens = estimateAgentMessages(protectedTail);
+          workBudget = input.budgetTokens - tailTokens;
+          if (workBudget <= 0) throw new ProtectedContextOverflowError(tailTokens, input.budgetTokens);
+          compiled = await runWorkCompile(workBudget);
+        } else {
+          throw error;
+        }
+      } else {
+        throw error;
+      }
+    }
     const contextMessage: UserMessage | null = compiled.markdown
       ? {
           role: "user",
@@ -131,6 +145,21 @@ export function createHarnessContextTransform(input: {
       ...(progressMessage ? [progressMessage] : []), ...messages];
     if (estimateAgentMessages(withContext) <= input.budgetTokens) return withContext;
 
+    const workTokens = contextMessage ? estimateAgentMessages([contextMessage as AgentMessage]) : 0;
+    const progressTokens=progressMessage?estimateAgentMessages([progressMessage]):0;
+    // When work context + active tool exchanges together leave insufficient room for
+    // the summary, extract all remaining closed tool exchanges before failing.
+    if (lastUserIndex >= 0 && input.conversationCompactor
+      && (input.budgetTokens - workTokens - tailTokens - progressTokens) <= Math.min(512, Math.floor(input.budgetTokens * 0.1))
+      && closedToolExchanges(protectedTail.slice(1))) {
+      const split = splitCompactableTail(protectedTail, input.budgetTokens, 0);
+      if (split.extracted.length > 0) {
+        historicalMessages = [...historicalMessages, ...split.extracted];
+        protectedTail = split.remaining;
+        tailTokens = estimateAgentMessages(protectedTail);
+      }
+    }
+
     if (!input.conversationCompactor || historicalMessages.length === 0) {
       throw new ProtectedContextOverflowError(
         estimateAgentMessages(contextMessage ? [contextMessage as AgentMessage, ...protectedTail] : protectedTail),
@@ -138,9 +167,7 @@ export function createHarnessContextTransform(input: {
       );
     }
 
-    const workTokens = contextMessage ? estimateAgentMessages([contextMessage as AgentMessage]) : 0;
-    const progressTokens=progressMessage?estimateAgentMessages([progressMessage]):0;
-    const summaryBudget = input.budgetTokens - workTokens - tailTokens-progressTokens;
+    const summaryBudget = input.budgetTokens - workTokens - tailTokens - progressTokens;
     if (summaryBudget <= 0) {
       throw new ProtectedContextOverflowError(workTokens + tailTokens, input.budgetTokens);
     }
@@ -148,38 +175,96 @@ export function createHarnessContextTransform(input: {
     const extendsCache=cached&&cached.frames.length<=frames.length&&cached.frames.every((frame,i)=>frame===frames[i]);
     const delta=extendsCache?historicalMessages.slice(cached!.frames.length):[];
     const cachedTokens=extendsCache?estimateTextTokens(cached!.summary)+estimateAgentMessages(delta):Infinity;
+    const runCompaction = async (historyText: string, maxTokens: number): Promise<string> => {
+      input.onContextCompression?.({ category: "session_context", phase: "start", sources: ["session transcript"] });
+      const compacted = (await input.conversationCompactor!({
+        history: historyText,
+        intent: latestUserText(messages),
+        maxTokens,
+        signal,
+      })).trim();
+      if (!compacted) throw new Error("Conversation compactor returned empty content");
+      cached = { frames, summary: compacted };
+      input.onContextCompression?.({ category: "session_context", phase: "end", sources: ["session transcript"] });
+      return compacted;
+    };
+    const buildFinal = (summaryText: string, keptDelta: AgentMessage[]): AgentMessage[] => [
+      ...(contextMessage ? [contextMessage as AgentMessage] : []),
+      { role: "user", content: `<conversation_summary>\n${summaryText}\n</conversation_summary>`, timestamp: Date.now() },
+      ...keptDelta,
+      ...(progressMessage ? [progressMessage] : []),
+      ...protectedTail,
+    ];
     let summary:string;
     let retainedDelta:AgentMessage[]=[];
     if(extendsCache&&cachedTokens<summaryBudget*0.7){summary=cached!.summary;retainedDelta=delta;}
     else {
-    input.onContextCompression?.({ category: "session_context", phase: "start", sources: ["session transcript"] });
-    summary = (await input.conversationCompactor({
-      history: extendsCache?`Previous notes (not execution authority):\n${cached!.summary}\n\nNew completed exchanges:\n${renderAgentMessages(delta)}`:renderAgentMessages(historicalMessages),
-      intent: latestUserText(messages),
-      maxTokens: summaryBudget,
-      signal,
-    })).trim();
-    if (!summary) throw new Error("Conversation compactor returned empty content");
-    cached={frames,summary};
-    input.onContextCompression?.({ category: "session_context", phase: "end", sources: ["session transcript"] });
+      summary = await runCompaction(
+        extendsCache?`Previous notes (not execution authority):\n${cached!.summary}\n\nNew completed exchanges:\n${renderAgentMessages(delta)}`:renderAgentMessages(historicalMessages),
+        summaryBudget,
+      );
     }
-    const summaryMessage: UserMessage = {
-      role: "user",
-      content: `<conversation_summary>\n${summary}\n</conversation_summary>`,
-      timestamp: Date.now(),
-    };
-    const finalMessages = [
-      ...(contextMessage ? [contextMessage as AgentMessage] : []),
-      summaryMessage,
-      ...retainedDelta,
-      ...(progressMessage?[progressMessage]:[]),
-      ...protectedTail,
-    ];
-    const finalTokens = estimateAgentMessages(finalMessages);
+    let finalMessages = buildFinal(summary, retainedDelta);
+    let finalTokens = estimateAgentMessages(finalMessages);
+    if (finalTokens > input.budgetTokens && retainedDelta.length > 0) {
+      summary = await runCompaction(
+        `Previous notes (not execution authority):\n${cached!.summary}\n\nNew completed exchanges:\n${renderAgentMessages(retainedDelta)}`,
+        summaryBudget,
+      );
+      retainedDelta = [];
+      finalMessages = buildFinal(summary, retainedDelta);
+      finalTokens = estimateAgentMessages(finalMessages);
+    }
+    if (finalTokens > input.budgetTokens) {
+      const tighterBudget = Math.max(128, Math.floor(summaryBudget * 0.5));
+      summary = await runCompaction(
+        `Compress these notes strictly under ${tighterBudget} tokens, keeping only exact artifact/revision IDs, completed vs failed operations, and unfinished steps:\n${summary}`,
+        tighterBudget,
+      );
+      finalMessages = buildFinal(summary, []);
+      finalTokens = estimateAgentMessages(finalMessages);
+    }
     if (finalTokens > input.budgetTokens) {
       throw new Error(`Compacted conversation still exceeds budget: ${finalTokens}/${input.budgetTokens} tokens`);
     }
     return finalMessages;
+  };
+}
+
+function splitCompactableTail(
+  protectedTail: ReadonlyArray<AgentMessage>,
+  budgetTokens: number,
+  keepRecentRatio: number,
+): { readonly extracted: AgentMessage[]; readonly remaining: AgentMessage[] } {
+  let boundary = protectedTail.length;
+  if (keepRecentRatio > 0) {
+    for (let i = protectedTail.length - 1; i >= 1; i--) {
+      if (protectedTail[i]?.role === "assistant" && closedToolExchanges(protectedTail.slice(i))
+        && estimateAgentMessages(protectedTail.slice(i)) < budgetTokens * keepRecentRatio) {
+        boundary = i;
+      }
+    }
+  }
+  // A just-returned image has not yet been seen by the conversational
+  // model. A text summary cannot replace that visual observation.
+  let latestImage = -1;
+  for (let i = protectedTail.length - 1; i >= 0; i--) {
+    if (imageCount(protectedTail[i]!) > 0) {
+      latestImage = i;
+      break;
+    }
+  }
+  if (latestImage > 0 && !protectedTail.slice(latestImage + 1).some((message) => message.role === "assistant")) {
+    for (let i = latestImage - 1; i >= 1; i--) {
+      if (protectedTail[i]?.role === "assistant") {
+        boundary = Math.min(boundary, i);
+        break;
+      }
+    }
+  }
+  return {
+    extracted: protectedTail.slice(1, boundary),
+    remaining: [protectedTail[0]!, ...protectedTail.slice(boundary)],
   };
 }
 

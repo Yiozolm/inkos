@@ -14,8 +14,11 @@ export class RecordedInputs<T> {
       name, label:name, description, parameters,
       execute: async (_id, input) => {
         const changeId = this.record(prepare(input as Static<S>));
-        const receipt = { changeId, operation:name, input };
-        return { content:[{type:"text",text:JSON.stringify(receipt)}], details:receipt };
+        const receipt = { changeId, operation: name, input };
+        // The tool call arguments directly above already hold `input`; emit a compact
+        // acknowledgement to the model so multi-turn workers don't double their context.
+        const wireReceipt = { changeId, operation: name, status: "recorded" };
+        return { content: [{ type: "text", text: JSON.stringify(wireReceipt) }], details: receipt };
       },
     };
   }

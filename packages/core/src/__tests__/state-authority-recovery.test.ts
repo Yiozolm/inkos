@@ -1,7 +1,10 @@
 import {expect,it,vi} from 'vitest';
+import {mkdtemp,mkdir,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {validateChapterTruthPersistence} from '../pipeline/chapter-truth-validation.js';
 import {createSettlementTools} from '../agents/settler-tool.js';
-import type {WriteChapterOutput} from '../agents/writer.js';
+import {WriterAgent, type WriteChapterOutput} from '../agents/writer.js';
 import type {ValidationResult} from '../agents/state-validator.js';
 import {StateValidatorAgent} from '../agents/state-validator.js';
 import {createLLMClient} from '../llm/provider.js';
@@ -147,3 +150,69 @@ it('passes previousDelta and converges across a second reconciliation retry',asy
   expect(result.validation).toMatchObject({consistent:true,reconciliationRequired:false});
   expect(result.persistenceOutput.runtimeStateDelta).toEqual(delta3);
 });
+
+it('keeps settler prompts focused on active baseline facts and canonical rules without duplicating contextPackage or historical facts',async()=>{
+  const bookDir=await mkdtemp(join(tmpdir(),'inkos-settler-scope-'));
+  const requests:Array<{max_tokens?:number;messages:Array<{role:string;content:string}>}>=[];
+  const server=createServer(async(req,res)=>{
+    const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(Buffer.from(chunk));
+    const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    requests.push(body);
+    const call=requests.length===1
+      ? {id:'f1',type:'function',function:{name:'record_chapter_fact',arguments:JSON.stringify({subject:'Lynn',predicate:'location',object:'Cubicle 5'})}}
+      : {id:'s1',type:'function',function:{name:'submit_runtime_state_delta',arguments:JSON.stringify({
+          postSettlement:'Settled.',title:'Cubicle 5',characters:'Lynn',events:'Entered cubicle 5.',
+          stateChanges:'Location updated.',hookActivity:'',mood:'focused',chapterType:'scene',changeIds:[1],
+        })}};
+    res.writeHead(200,{'Content-Type':'application/json'});
+    res.end(JSON.stringify({choices:[{finish_reason:'tool_calls',message:{tool_calls:[call]}}]}));
+  });
+  server.listen(0,'127.0.0.1');await once(server,'listening');
+  try{
+    await mkdir(join(bookDir,'story'),{recursive:true});
+    await writeFile(join(bookDir,'story/book_rules.md'),'# Rules\nCANON_RULE_KEEP\n');
+    await writeFile(join(bookDir,'story/book_rules.json'),JSON.stringify({version:'2',prohibitions:[],enableFullCastTracking:false,allowedDeviations:[]}));
+    const client=createLLMClient({
+      service:'custom',provider:'openai',configSource:'studio',model:'deepseek-flash',apiKey:'fixture',
+      baseUrl:`http://127.0.0.1:${(server.address() as {port:number}).port}/v1`,apiFormat:'chat',stream:false,thinkingBudget:0,
+    });
+    const baseline:RuntimeStateSnapshot={
+      manifest:{schemaVersion:2,language:'en',lastAppliedChapter:8,projectionVersion:1},
+      currentState:{chapter:8,facts:[
+        {subject:'Lynn',predicate:'location',object:'Lobby',validFromChapter:8,validUntilChapter:null,sourceChapter:8},
+        {subject:'OldProp',predicate:'status',object:'EXPIRED_HISTORICAL_DO_NOT_SEND',validFromChapter:1,validUntilChapter:3,sourceChapter:1},
+      ]},
+      hooks:{hooks:[]},chapterSummaries:{rows:[]},
+    };
+    const writer=new WriterAgent({client,model:'deepseek-flash',projectRoot:bookDir});
+    await writer.settleChapterState({
+      book:{id:'b',title:'BodyShop2047',genre:'sci-fi',platform:'other',status:'active',targetChapters:20,chapterWordCount:5000,language:'en',createdAt:new Date().toISOString(),updatedAt:new Date().toISOString()},
+      bookDir,chapterNumber:9,title:'Cubicle 5',content:'Lynn walked into Cubicle 5.',
+      baselineSnapshot:baseline,
+      chapterIntent:'LONG_REVISION_INSTRUCTION_SHOULD_NOT_LEAK',
+      contextPackage:{chapter:9,selectedContext:[
+        {source:'story/book_rules.md',reason:'rules',excerpt:'CANON_RULE_KEEP',protection:'protected'},
+        {source:'runtime/current_state#1-dup',reason:'dup',excerpt:'DUPLICATE_STATE_DO_NOT_SEND',protection:'protected'},
+        {source:'story/outline/volume_map.md',reason:'outline',excerpt:'OUTLINE_PLAN_DO_NOT_SEND',protection:'compressible'},
+        {source:'story/author_intent.md',reason:'intent',excerpt:'AUTHOR_INTENT_DO_NOT_SEND',protection:'protected'},
+      ]},
+    });
+    expect(requests).toHaveLength(2);
+    const turn1User=requests[0]!.messages.find(m=>m.role==='user')!.content;
+    expect(turn1User).toContain('CANON_RULE_KEEP');
+    expect(turn1User).toContain('Lobby');
+    expect(turn1User).not.toContain('EXPIRED_HISTORICAL_DO_NOT_SEND');
+    expect(turn1User).not.toContain('DUPLICATE_STATE_DO_NOT_SEND');
+    expect(turn1User).not.toContain('OUTLINE_PLAN_DO_NOT_SEND');
+    expect(turn1User).not.toContain('AUTHOR_INTENT_DO_NOT_SEND');
+    expect(turn1User).not.toContain('LONG_REVISION_INSTRUCTION_SHOULD_NOT_LEAK');
+    expect(requests[0]!.max_tokens).toBeLessThanOrEqual(8192);
+    // Compact wire receipt in turn 2 must not echo full fact payload back
+    const turn2Tool=requests[1]!.messages.find(m=>m.role==='tool')!;
+    expect(JSON.parse(turn2Tool.content)).toEqual({changeId:1,operation:'record_chapter_fact',status:'recorded'});
+  }finally{
+    server.closeAllConnections();
+    await new Promise<void>((resolve,reject)=>server.close(err=>err?reject(err):resolve()));
+    await rm(bookDir,{recursive:true,force:true});
+  }
+},15000);

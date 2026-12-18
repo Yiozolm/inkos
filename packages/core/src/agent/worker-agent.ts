@@ -15,6 +15,7 @@ import type { Static, TSchema } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 import {
   chatCompletion,
+  estimatePiContextTokens,
   withLLMModel,
   piPromptTokens,
   createStreamMonitor,
@@ -163,6 +164,89 @@ function contextMessages(context: Context): LLMMessage[] {
     });
   }
   return messages;
+}
+
+const COMPACTED_WORKER_REASONING = "Prior turn reasoning compacted.";
+const MIN_CLAMPED_WORKER_OUTPUT_TOKENS = 1024;
+const WORKER_WINDOW_SAFETY_MARGIN = 256;
+
+function compactWorkerContextIfNeeded(
+  context: Context,
+  model: Model<Api>,
+  requestedMaxTokens: number | undefined,
+): { readonly context: Context; readonly maxTokens: number | undefined } {
+  const window = model.contextWindow;
+  const effectiveRequested = Number.isFinite(requestedMaxTokens)
+    ? requestedMaxTokens!
+    : Number.isFinite(model.maxTokens)
+      ? model.maxTokens
+      : 4096;
+  if (!Number.isFinite(window) || window <= 0) {
+    return { context, maxTokens: requestedMaxTokens };
+  }
+
+  let current = context;
+  let estimated = estimatePiContextTokens(current);
+  if (estimated + effectiveRequested <= window) {
+    return { context: current, maxTokens: requestedMaxTokens };
+  }
+
+  // Compact earlier closed assistant/tool turns inside multi-turn supporting-tool workers
+  // while preserving non-empty thinking blocks required by DeepSeek/thinking-mode APIs.
+  let lastAssistantIndex = -1;
+  for (let i = current.messages.length - 1; i >= 0; i -= 1) {
+    if (current.messages[i]?.role === "assistant") {
+      lastAssistantIndex = i;
+      break;
+    }
+  }
+  const compactThinkingUpTo = (maxExclusiveIndex: number) => {
+    const compacted = current.messages.map((message, index) => {
+      if (index >= maxExclusiveIndex || message.role !== "assistant") return message;
+      let changed = false;
+      const content = message.content.map((part) => {
+        if (part.type === "thinking" && typeof part.thinking === "string" && part.thinking.length > 64) {
+          changed = true;
+          return { ...part, thinking: COMPACTED_WORKER_REASONING };
+        }
+        return part;
+      });
+      return changed ? { ...message, content } : message;
+    });
+    current = { ...current, messages: compacted };
+    estimated = estimatePiContextTokens(current);
+  };
+  if (lastAssistantIndex > 0) {
+    compactThinkingUpTo(lastAssistantIndex);
+  }
+  if (estimated + effectiveRequested > window && lastAssistantIndex >= 0 && lastAssistantIndex < current.messages.length - 1) {
+    // Even the latest assistant turn has already received its toolResult; compact its
+    // bulky scratchpad thinking while keeping a non-empty reasoning_content string.
+    compactThinkingUpTo(lastAssistantIndex + 1);
+  }
+
+  if (estimated + effectiveRequested > window && lastAssistantIndex > 0) {
+    const compactedResults = current.messages.map((message, index) => {
+      if (index >= lastAssistantIndex || message.role !== "toolResult" || message.isError) return message;
+      const text = textFromContent(message.content);
+      if (text.length <= 320) return message;
+      return {
+        ...message,
+        content: [{ type: "text" as const, text: `${text.slice(0, 240)}... [compacted prior tool result]` }],
+      };
+    });
+    current = { ...current, messages: compactedResults };
+    estimated = estimatePiContextTokens(current);
+  }
+
+  if (estimated + effectiveRequested > window) {
+    const availableOutput = window - estimated - WORKER_WINDOW_SAFETY_MARGIN;
+    if (availableOutput >= MIN_CLAMPED_WORKER_OUTPUT_TOKENS) {
+      return { context: current, maxTokens: Math.min(effectiveRequested, availableOutput) };
+    }
+  }
+
+  return { context: current, maxTokens: requestedMaxTokens };
 }
 
 function combineSignals(primary: AbortSignal | undefined, secondary: AbortSignal | undefined): AbortSignal | undefined {
@@ -438,10 +522,15 @@ export async function runWorkerAgentTool<TParameters extends TSchema>(
           JSON.stringify({workerBudget:{response:modelTurns,maxResponses:maxResultTurns,remainingResponses:maxResultTurns-modelTurns,finalTool:resultTool.name}}),
         ].join('\n\n'),
       }:context;
+      const { context: windowSafeContext, maxTokens: effectiveMaxTokens } = compactWorkerContextIfNeeded(
+        boundedContext,
+        streamModel,
+        options.maxTokens,
+      );
       const resultOptions = {
           ...streamOptions,
           ...(temperature !== undefined ? { temperature } : {}),
-          ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
+          ...(effectiveMaxTokens !== undefined ? { maxTokens: effectiveMaxTokens } : {}),
           signal: combineSignals(streamOptions?.signal, options.signal),
           // The host requires a typed result; transport uses default tool
           // selection and gives bounded feedback when that result is missing.
@@ -451,8 +540,8 @@ export async function runWorkerAgentTool<TParameters extends TSchema>(
           onPayload: (payload: unknown) => payload && typeof payload === "object" ? { ...client.defaults.extra, ...payload } : payload,
         };
       return client.stream === false
-        ? guardedPiNonStreaming(streamModel, boundedContext, resultOptions, client.proxyUrl)
-        : guardedPiStream(streamModel, boundedContext, resultOptions, 1, {firstEventTimeoutMs:300_000,idleTimeoutMs:300_000});
+        ? guardedPiNonStreaming(streamModel, windowSafeContext, resultOptions, client.proxyUrl)
+        : guardedPiStream(streamModel, windowSafeContext, resultOptions, 1, {firstEventTimeoutMs:300_000,idleTimeoutMs:300_000});
     },
     getApiKey: () => client._apiKey,
   });
