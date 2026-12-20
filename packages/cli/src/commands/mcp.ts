@@ -1,0 +1,129 @@
+import { join, resolve } from "node:path";
+import { Command } from "commander";
+import {
+  PipelineRunner,
+  createInkosMcpServer,
+  recoverAtomicFileSets,
+  type McpPipelineResolver,
+} from "@actalk/inkos-core";
+import { createRequire } from "node:module";
+import { buildPipelineConfig, loadConfig, log, logError } from "../utils.js";
+import {
+  DEFAULT_ANTIGRAVITY_MCP_SERVER_NAME,
+  buildAntigravityMcpServerEntry,
+  installAntigravityIntegration,
+} from "../mcp/antigravity.js";
+
+const require = createRequire(import.meta.url);
+const { version } = require("../../package.json") as { version: string };
+
+function redirectStdoutConsoleToStderr(): () => void {
+  const originalLog = console.log;
+  const originalInfo = console.info;
+  const originalDebug = console.debug;
+  console.log = (...args: unknown[]) => console.error(...args);
+  console.info = (...args: unknown[]) => console.error(...args);
+  console.debug = (...args: unknown[]) => console.error(...args);
+  return () => {
+    console.log = originalLog;
+    console.info = originalInfo;
+    console.debug = originalDebug;
+  };
+}
+
+function createCliPipelineResolver(): McpPipelineResolver {
+  return async (projectRoot: string) => {
+    const config = await loadConfig({ projectRoot, requireApiKey: true });
+    const pipeline = new PipelineRunner(buildPipelineConfig(config, projectRoot, { quiet: true }));
+    return {
+      pipeline,
+      language: config.language === "en" ? "en" : "zh",
+    };
+  };
+}
+
+export const mcpCommand = new Command("mcp")
+  .description("Run InkOS as an MCP (Model Context Protocol) stdio server for Antigravity and other MCP clients")
+  .option("--project <dir>", "Default InkOS project root directory (defaults to INKOS_PROJECT_ROOT or current directory)")
+  .option("--no-pipeline", "Disable optional InkOS LLM pipeline tools (expose only zero-LLM deterministic tools)")
+  .action(async (opts: { project?: string; pipeline?: boolean }) => {
+    const restoreConsole = redirectStdoutConsoleToStderr();
+    try {
+      const defaultProjectRoot = resolve(opts.project?.trim() || process.env.INKOS_PROJECT_ROOT?.trim() || process.cwd());
+      // Scope startup journal recovery strictly to works/ so launching `inkos mcp`
+      // from a home directory or non-InkOS cwd never recursively scans unrelated folders.
+      await recoverAtomicFileSets(join(defaultProjectRoot, "works"), true).catch(() => undefined);
+
+      const includePipelineTools = opts.pipeline !== false;
+      const server = createInkosMcpServer({
+        defaultProjectRoot,
+        serverVersion: version,
+        includePipelineTools,
+        ...(includePipelineTools ? { resolvePipeline: createCliPipelineResolver() } : {}),
+      });
+
+      await server.serveStdio();
+    } catch (error) {
+      logError(`MCP server failed: ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 1;
+    } finally {
+      restoreConsole();
+    }
+  });
+
+mcpCommand
+  .command("print-config")
+  .description("Print the Antigravity mcp_config.json snippet for connecting InkOS")
+  .option("--project <dir>", "Optional default InkOS novel project directory")
+  .option("--name <serverName>", "MCP server name in mcpServers", DEFAULT_ANTIGRAVITY_MCP_SERVER_NAME)
+  .option("--no-pipeline", "Expose only zero-LLM deterministic tools")
+  .option("--use-bin", 'Use "inkos" from PATH instead of pinning the current node binary and dist entrypoint')
+  .action((opts: { project?: string; name?: string; pipeline?: boolean; useBin?: boolean }) => {
+    const serverName = opts.name?.trim() || DEFAULT_ANTIGRAVITY_MCP_SERVER_NAME;
+    const entry = buildAntigravityMcpServerEntry({
+      projectRoot: opts.project,
+      noPipeline: opts.pipeline === false,
+      useBin: opts.useBin,
+    });
+    log(JSON.stringify({ mcpServers: { [serverName]: entry } }, null, 2));
+  });
+
+mcpCommand
+  .command("install-antigravity")
+  .description("Register the InkOS MCP server in Antigravity (~/.gemini/config/mcp_config.json) and install the companion skill")
+  .option("--project <dir>", "Optional default InkOS novel project directory")
+  .option("--name <serverName>", "MCP server name in mcpServers", DEFAULT_ANTIGRAVITY_MCP_SERVER_NAME)
+  .option("--config <path>", "Custom mcp_config.json path (defaults to ~/.gemini/config/mcp_config.json)")
+  .option("--skill-dir <dir>", "Custom skill directory (defaults to ~/.gemini/config/skills/inkos-writing)")
+  .option("--no-pipeline", "Expose only zero-LLM deterministic tools")
+  .option("--no-skill", "Skip installing the companion inkos-writing Antigravity skill")
+  .option("--use-bin", 'Use "inkos" from PATH instead of pinning the current node binary and dist entrypoint')
+  .action(async (opts: {
+    project?: string;
+    name?: string;
+    config?: string;
+    skillDir?: string;
+    pipeline?: boolean;
+    skill?: boolean;
+    useBin?: boolean;
+  }) => {
+    try {
+      const installed = await installAntigravityIntegration({
+        projectRoot: opts.project,
+        serverName: opts.name,
+        configPath: opts.config,
+        skillDir: opts.skillDir,
+        noPipeline: opts.pipeline === false,
+        installSkill: opts.skill !== false,
+        useBin: opts.useBin,
+      });
+      log(`Registered MCP server "${installed.serverName}" in ${installed.configPath}`);
+      if (installed.skillPath) {
+        log(`Installed companion Antigravity skill at ${installed.skillPath}`);
+      }
+      log("Restart Antigravity (or start a new session) to load the InkOS MCP tools.");
+    } catch (error) {
+      logError(`Failed to install Antigravity integration: ${error instanceof Error ? error.message : String(error)}`);
+      process.exit(1);
+    }
+  });

@@ -1,0 +1,192 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export interface AntigravityMcpServerEntry {
+  readonly command: string;
+  readonly args: ReadonlyArray<string>;
+  readonly env?: Readonly<Record<string, string>>;
+}
+
+export interface BuildAntigravityConfigOptions {
+  readonly projectRoot?: string;
+  readonly noPipeline?: boolean;
+  readonly useBin?: boolean;
+  readonly nodePath?: string;
+  readonly cliEntryPath?: string;
+}
+
+export interface InstallAntigravityOptions extends BuildAntigravityConfigOptions {
+  readonly serverName?: string;
+  readonly configPath?: string;
+  readonly skillDir?: string;
+  readonly installSkill?: boolean;
+}
+
+export interface InstallAntigravityResult {
+  readonly serverName: string;
+  readonly configPath: string;
+  readonly entry: AntigravityMcpServerEntry;
+  readonly skillPath?: string;
+}
+
+export const DEFAULT_ANTIGRAVITY_MCP_SERVER_NAME = "inkos";
+
+export const ANTIGRAVITY_INKOS_SKILL_MD = `---
+name: inkos-writing
+description: >-
+  Write, revise, inspect, reconcile state projections, and export InkOS longform
+  novel workspaces directly from Antigravity through the InkOS MCP server.
+  Activate whenever working on an InkOS novel project (works/<bookId>/source/book.json),
+  continuing chapters, applying spot-fixes, repairing STATE_PROJECTION_GAP, updating
+  author_intent/current_focus/book.json, or exporting manuscripts.
+---
+
+# InkOS Novel Authoring Workflow (Antigravity + InkOS MCP)
+
+Use the \`inkos\` MCP server to keep every chapter, state ledger, snapshot, and \`work.json\` revision 100% consistent with InkOS TUI and Studio — without needing an external LLM API key configured inside InkOS.
+
+## 1. Always Start With Governed Context
+
+1. Call \`inkos_list_works\` (pass \`projectRoot\` if the novel directory differs from the MCP default).
+2. Call \`inkos_get_book_context\` for the target \`bookId\` to read:
+   - \`book\` config (\`chapterWordCount\`, \`targetChapters\`, \`minChapterLength\`, \`maxChapterLength\`)
+   - \`progress\` (\`nextChapterNumber\`, \`lastAppliedChapter\`, \`pendingProjectionChapter\`, \`degradedChapters\`)
+   - \`controlDocuments\` (\`author_intent.md\`, \`current_focus.md\`)
+   - \`runtimeState\` (active facts, open/progressing hooks, chapter summaries)
+   - Core canon (\`book_rules.md\`, \`story_frame.md\`, \`volume_map.md\`, \`style_guide.md\`) and the latest chapter.
+3. Read additional role cards or reference drafts as needed with \`inkos_read_story_file\`.
+
+## 2. Check and Repair State Projection Gaps First
+
+If \`progress.pendingProjectionChapter\` is not \`null\`:
+
+1. Call \`inkos_read_chapter\` for that chapter (reviewing prose and any \`state-reconciliation\` observations).
+2. Call \`inkos_inspect_state\` with \`snapshotChapter: N - 1\` to inspect the exact active baseline facts and hooks before chapter \`N\`.
+3. Build the grounded \`RuntimeStateDelta\` for chapter \`N\` and call \`inkos_apply_state_delta\`:
+   - \`factOps.upsert\`: only facts explicitly established in chapter \`N\`.
+   - \`factOps.expire\`: must use the **exact** \`subject\` and \`predicate\` (and optional \`object\`) of an active baseline fact. If rejected with \`STATE_FACT_SELECTOR_UNMATCHED\`, copy the exact key from the returned \`candidates\`.
+   - \`hookOps.upsert\`: reuse existing \`hookId\`s for ongoing promises; use \`hookOps.resolve\` / \`hookOps.defer\` / \`hookOps.mention\` for lifecycle transitions; submit brand-new promises via \`newHookCandidates\`.
+   - \`chapterSummary\`: concise single-row summary for \`chapter_summaries.md\`.
+
+## 3. Authoring & Editing (Preferred Zero-LLM Mode)
+
+- **Write the next chapter**: Draft prose directly in Antigravity honoring \`author_intent.md\`, \`current_focus.md\`, \`book_rules.md\`, and \`book.chapterWordCount\`, then commit prose + \`runtimeStateDelta\` atomically via \`inkos_commit_chapter\`.
+- **Spot-fix an existing chapter**: Read exact text with \`inkos_read_chapter\`, then apply all local edits in one atomic \`inkos_patch_chapter\` call (preserves untouched prose and archives the previous version). Pass \`runtimeStateDelta\` if modifying the latest chapter's facts/hooks, or replay downstream chapters with \`inkos_apply_state_delta(deltas: [...])\`.
+- **Replace a whole chapter**: Use \`inkos_replace_chapter\`.
+- **Update long-term direction or specs**: Use \`inkos_update_truth_file\` (for \`author_intent.md\`, \`current_focus.md\`, outlines, role cards, etc.) and \`inkos_update_book_config\` (for \`chapterWordCount\`, \`targetChapters\`, length bounds, etc.). Never overwrite derived projection markdown files directly.
+- **Export manuscript**: Use \`inkos_export_book\` (\`txt\`, \`md\`, or \`epub\`).
+
+## 4. Optional InkOS LLM Pipeline Delegation
+
+Only when the user explicitly wants InkOS's own configured LLM agents (Writer / Reviser / ContinuityAuditor / Settler) to run, call \`inkos_pipeline_write_chapters\`, \`inkos_pipeline_revise_chapter\`, \`inkos_pipeline_review_chapter\`, or \`inkos_pipeline_resync_state\`.
+`;
+
+export function defaultAntigravityConfigPath(home = homedir()): string {
+  return join(home, ".gemini", "config", "mcp_config.json");
+}
+
+export function defaultAntigravitySkillDir(home = homedir()): string {
+  return join(home, ".gemini", "config", "skills", "inkos-writing");
+}
+
+export function defaultCliEntryPath(): string {
+  return fileURLToPath(new URL("../index.js", import.meta.url));
+}
+
+export function buildAntigravityMcpServerEntry(
+  options: BuildAntigravityConfigOptions = {},
+): AntigravityMcpServerEntry {
+  const mcpArgs: string[] = ["mcp"];
+  if (options.projectRoot?.trim()) {
+    mcpArgs.push("--project", resolve(options.projectRoot.trim()));
+  }
+  if (options.noPipeline) {
+    mcpArgs.push("--no-pipeline");
+  }
+
+  if (options.useBin) {
+    return {
+      command: "inkos",
+      args: mcpArgs,
+    };
+  }
+
+  return {
+    command: options.nodePath ?? process.execPath,
+    args: [options.cliEntryPath ?? defaultCliEntryPath(), ...mcpArgs],
+  };
+}
+
+export function mergeAntigravityMcpConfig(
+  existingContent: string | null,
+  serverName: string,
+  entry: AntigravityMcpServerEntry,
+): string {
+  let root: Record<string, unknown> = {};
+  if (existingContent !== null && existingContent.trim() !== "") {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(existingContent);
+    } catch (error) {
+      throw new Error(
+        `Existing Antigravity mcp_config.json is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Existing Antigravity mcp_config.json must contain a top-level JSON object.");
+    }
+    root = { ...(parsed as Record<string, unknown>) };
+  }
+
+  const existingServers = root.mcpServers;
+  if (existingServers !== undefined && (!existingServers || typeof existingServers !== "object" || Array.isArray(existingServers))) {
+    throw new Error('Existing Antigravity mcp_config.json "mcpServers" field must be an object.');
+  }
+
+  const nextServers: Record<string, unknown> = {
+    ...(existingServers as Record<string, unknown> | undefined),
+    [serverName]: entry,
+  };
+
+  const merged = {
+    ...root,
+    mcpServers: nextServers,
+  };
+  return `${JSON.stringify(merged, null, 2)}\n`;
+}
+
+export async function installAntigravityIntegration(
+  options: InstallAntigravityOptions = {},
+): Promise<InstallAntigravityResult> {
+  const serverName = options.serverName?.trim() || DEFAULT_ANTIGRAVITY_MCP_SERVER_NAME;
+  const configPath = resolve(options.configPath?.trim() || defaultAntigravityConfigPath());
+  const entry = buildAntigravityMcpServerEntry(options);
+
+  let existingContent: string | null = null;
+  try {
+    existingContent = await readFile(configPath, "utf-8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+
+  const mergedJson = mergeAntigravityMcpConfig(existingContent, serverName, entry);
+  await mkdir(dirname(configPath), { recursive: true });
+  await writeFile(configPath, mergedJson, "utf-8");
+
+  let skillPath: string | undefined;
+  if (options.installSkill !== false) {
+    const skillDir = resolve(options.skillDir?.trim() || defaultAntigravitySkillDir());
+    await mkdir(skillDir, { recursive: true });
+    skillPath = join(skillDir, "SKILL.md");
+    await writeFile(skillPath, ANTIGRAVITY_INKOS_SKILL_MD, "utf-8");
+  }
+
+  return {
+    serverName,
+    configPath,
+    entry,
+    ...(skillPath ? { skillPath } : {}),
+  };
+}
