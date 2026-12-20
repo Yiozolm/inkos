@@ -3,10 +3,17 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+export type AntigravityToolLoading = "eager" | "lazy";
+
+export interface AntigravityMcpToolConfig {
+  readonly eager?: boolean;
+}
+
 export interface AntigravityMcpServerEntry {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
   readonly env?: Readonly<Record<string, string>>;
+  readonly tools?: Readonly<Record<string, AntigravityMcpToolConfig>>;
 }
 
 export interface BuildAntigravityConfigOptions {
@@ -15,6 +22,8 @@ export interface BuildAntigravityConfigOptions {
   readonly useBin?: boolean;
   readonly nodePath?: string;
   readonly cliEntryPath?: string;
+  readonly toolLoading?: AntigravityToolLoading;
+  readonly eagerTools?: ReadonlyArray<string>;
 }
 
 export interface InstallAntigravityOptions extends BuildAntigravityConfigOptions {
@@ -32,6 +41,17 @@ export interface InstallAntigravityResult {
 }
 
 export const DEFAULT_ANTIGRAVITY_MCP_SERVER_NAME = "inkos";
+
+export const DEFAULT_ANTIGRAVITY_EAGER_TOOLS: ReadonlyArray<string> = [
+  "inkos_list_works",
+  "inkos_get_book_context",
+  "inkos_read_chapter",
+  "inkos_inspect_state",
+  "inkos_commit_chapter",
+  "inkos_patch_chapter",
+  "inkos_apply_state_delta",
+  "inkos_update_truth_file",
+];
 
 export const ANTIGRAVITY_INKOS_SKILL_MD = `---
 name: inkos-writing
@@ -64,7 +84,7 @@ If \`progress.pendingProjectionChapter\` is not \`null\`:
 
 1. Call \`inkos_read_chapter\` for that chapter (reviewing prose and any \`state-reconciliation\` observations).
 2. Call \`inkos_inspect_state\` with \`snapshotChapter: N - 1\` to inspect the exact active baseline facts and hooks before chapter \`N\`.
-3. Build the grounded \`RuntimeStateDelta\` for chapter \`N\` and call \`inkos_apply_state_delta\`:
+3. Build the grounded \`RuntimeStateDelta\` for chapter \`N\` and call \`inkos_apply_state_delta\` (prefer \`deltas: [{ chapter: N, ... }]\`):
    - \`factOps.upsert\`: only facts explicitly established in chapter \`N\`.
    - \`factOps.expire\`: must use the **exact** \`subject\` and \`predicate\` (and optional \`object\`) of an active baseline fact. If rejected with \`STATE_FACT_SELECTOR_UNMATCHED\`, copy the exact key from the returned \`candidates\`.
    - \`hookOps.upsert\`: reuse existing \`hookId\`s for ongoing promises; use \`hookOps.resolve\` / \`hookOps.defer\` / \`hookOps.mention\` for lifecycle transitions; submit brand-new promises via \`newHookCandidates\`.
@@ -72,13 +92,20 @@ If \`progress.pendingProjectionChapter\` is not \`null\`:
 
 ## 3. Authoring & Editing (Preferred Zero-LLM Mode)
 
-- **Write the next chapter**: Draft prose directly in Antigravity honoring \`author_intent.md\`, \`current_focus.md\`, \`book_rules.md\`, and \`book.chapterWordCount\`, then commit prose + \`runtimeStateDelta\` atomically via \`inkos_commit_chapter\`.
+- **Write the next chapter**: Draft prose directly in Antigravity honoring \`author_intent.md\`, \`current_focus.md\`, \`book_rules.md\`, and \`book.chapterWordCount\`, aiming safely above \`book.minChapterLength\` (if set) so length-guard retries do not bloat context, then commit prose + \`runtimeStateDelta\` atomically via \`inkos_commit_chapter\`.
 - **Spot-fix an existing chapter**: Read exact text with \`inkos_read_chapter\`, then apply all local edits in one atomic \`inkos_patch_chapter\` call (preserves untouched prose and archives the previous version). Pass \`runtimeStateDelta\` if modifying the latest chapter's facts/hooks, or replay downstream chapters with \`inkos_apply_state_delta(deltas: [...])\`.
 - **Replace a whole chapter**: Use \`inkos_replace_chapter\`.
-- **Update long-term direction or specs**: Use \`inkos_update_truth_file\` (for \`author_intent.md\`, \`current_focus.md\`, outlines, role cards, etc.) and \`inkos_update_book_config\` (for \`chapterWordCount\`, \`targetChapters\`, length bounds, etc.). Never overwrite derived projection markdown files directly.
+- **Update long-term direction or specs**: Use \`inkos_update_truth_file\` (for \`author_intent.md\`, \`current_focus.md\`, outlines, role cards, etc.) and \`inkos_update_book_config\` (for \`chapterWordCount\`, \`targetChapters\`, length bounds — pass \`0\` to clear bounds). Never overwrite derived projection markdown files directly.
 - **Export manuscript**: Use \`inkos_export_book\` (\`txt\`, \`md\`, or \`epub\`).
 
-## 4. Optional InkOS LLM Pipeline Delegation
+## 4. Antigravity Invocation & Stability Hygiene
+
+- **Eager vs. Lazy calls**: When InkOS core tools are eagerly loaded (\`mcp_inkos_inkos_*\`), invoke them directly with a concise \`toolSummary\` if required by the host. When calling lazy tools via \`call_mcp_tool\`, keep all tool parameters strictly inside \`Arguments\` with \`ServerName: "inkos"\` and \`ToolName\` (never put \`title\`, \`projectRoot\`, or \`toolSummary\` at top level).
+- **Avoid mixing deeply nested payloads with parallel batches**: Run \`inkos_apply_state_delta\` and \`inkos_update_truth_file(fileName: "book_rules.md", ...)\` in their own turn instead of bundling them with many parallel tool calls. For plain markdown truth files (role cards, focus, volume map), keep batches to ~3–5 calls per turn.
+- **Nested-argument corruption fallback**: If a host returns \`CORRUPTED_NESTED_ARGUMENT\` (or runs in lazy mode), do **not** retry the identical call with nested objects — pass \`runtimeStateDelta\`, \`deltas\`, \`delta\`, \`patches\`, or \`bookRulesData\` as a **JSON-encoded string** (the InkOS MCP server accepts both native objects/arrays and JSON strings).
+- **Context & HTTP 400 recovery**: Keep writing through an entire volume/arc uninterrupted (context up to ~350k+ stays coherent when InkOS state is synced cleanly); suggest \`/compact\` only at natural volume/arc boundaries after chapters and docs are committed. If a turn hits \`INVALID_ARGUMENT (code 400)\` mid-batch, split into a single tool call rather than repeating the same batched turn.
+
+## 5. Optional InkOS LLM Pipeline Delegation
 
 Only when the user explicitly wants InkOS's own configured LLM agents (Writer / Reviser / ContinuityAuditor / Settler) to run, call \`inkos_pipeline_write_chapters\`, \`inkos_pipeline_revise_chapter\`, \`inkos_pipeline_review_chapter\`, or \`inkos_pipeline_resync_state\`.
 `;
@@ -106,16 +133,24 @@ export function buildAntigravityMcpServerEntry(
     mcpArgs.push("--no-pipeline");
   }
 
+  const toolLoading: AntigravityToolLoading = options.toolLoading ?? "eager";
+  const eagerList = options.eagerTools ?? DEFAULT_ANTIGRAVITY_EAGER_TOOLS;
+  const tools = toolLoading === "eager" && eagerList.length > 0
+    ? Object.fromEntries(eagerList.map((name) => [name, { eager: true }]))
+    : undefined;
+
   if (options.useBin) {
     return {
       command: "inkos",
       args: mcpArgs,
+      ...(tools ? { tools } : {}),
     };
   }
 
   return {
     command: options.nodePath ?? process.execPath,
     args: [options.cliEntryPath ?? defaultCliEntryPath(), ...mcpArgs],
+    ...(tools ? { tools } : {}),
   };
 }
 

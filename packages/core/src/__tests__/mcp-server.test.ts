@@ -469,4 +469,173 @@ describe("InkOS MCP Server", () => {
     const listPayload = parseToolPayload(lines[1]!).payload;
     expect((listPayload.works as Array<{ id: string }>)[0]!.id).toBe(bookId);
   });
+
+  it("exposes strict Gemini-compatible schemas without type arrays or untyped objects", () => {
+    const server = createInkosMcpServer({ defaultProjectRoot: process.cwd(), includePipelineTools: true });
+    const tools = server.listTools();
+    expect(tools.length).toBeGreaterThanOrEqual(18);
+
+    const walk = (node: unknown, path: string): void => {
+      if (!node || typeof node !== "object") return;
+      const obj = node as Record<string, unknown>;
+      if ("type" in obj) {
+        expect(Array.isArray(obj.type), `${path} must not use JSON Schema type array`).toBe(false);
+        if (obj.type === "object") {
+          expect(obj.properties && typeof obj.properties === "object", `${path} must define typed properties`).toBe(true);
+        }
+      }
+      for (const forbidden of ["oneOf", "anyOf", "allOf", "$ref"]) {
+        expect(obj[forbidden], `${path} must not use ${forbidden}`).toBeUndefined();
+      }
+      if (obj.properties && typeof obj.properties === "object") {
+        for (const [k, v] of Object.entries(obj.properties as Record<string, unknown>)) {
+          walk(v, `${path}.${k}`);
+        }
+      }
+      if (obj.items) {
+        walk(obj.items, `${path}[]`);
+      }
+    };
+
+    for (const tool of tools) {
+      walk(tool.inputSchema, tool.name);
+    }
+  });
+
+  it("accepts JSON-stringified nested payloads and rejects corrupted null/primitive nested arguments", async () => {
+    const { projectRoot, bookId, state } = await createTempBookFixture();
+    const server = createInkosMcpServer({ defaultProjectRoot: projectRoot, includePipelineTools: false });
+    const callTool = async (name: string, args: Record<string, unknown>) =>
+      parseToolPayload(await server.handleMessage({
+        jsonrpc: "2.0",
+        id: name,
+        method: "tools/call",
+        params: { name, arguments: args },
+      }));
+
+    // 1. bookRulesData: null -> CORRUPTED_NESTED_ARGUMENT; JSON string -> succeeds
+    const corruptedRules = await callTool("inkos_update_truth_file", {
+      bookId,
+      fileName: "book_rules.md",
+      content: "# 书规\n",
+      bookRulesData: null,
+    });
+    expect(corruptedRules.isError).toBe(true);
+    expect(corruptedRules.payload.code).toBe("CORRUPTED_NESTED_ARGUMENT");
+
+    const stringRules = await callTool("inkos_update_truth_file", {
+      bookId,
+      fileName: "book_rules.md",
+      content: "# 书规\n\n- 严守信息边界\n",
+      bookRulesData: JSON.stringify({
+        version: "2",
+        prohibitions: ["严守信息边界"],
+        enableFullCastTracking: true,
+        allowedDeviations: [],
+      }),
+    });
+    expect(stringRules.isError).toBe(false);
+
+    // 2. runtimeStateDelta: null -> CORRUPTED_NESTED_ARGUMENT (must NOT silently commit empty delta)
+    const corruptedCommit = await callTool("inkos_commit_chapter", {
+      bookId,
+      chapterNumber: 1,
+      title: "失真测试",
+      content: "测试正文。",
+      runtimeStateDelta: null,
+    });
+    expect(corruptedCommit.isError).toBe(true);
+    expect(corruptedCommit.payload.code).toBe("CORRUPTED_NESTED_ARGUMENT");
+    expect(await state.loadChapterIndex(bookId)).toHaveLength(0);
+
+    // 3. runtimeStateDelta as JSON string -> succeeds
+    const stringCommit = await callTool("inkos_commit_chapter", {
+      bookId,
+      chapterNumber: 1,
+      title: "开篇",
+      content: "林川走进第五格工位。",
+      runtimeStateDelta: JSON.stringify({
+        chapter: 1,
+        factOps: { upsert: [{ subject: "林川", predicate: "位置", object: "第五格" }], expire: [] },
+        chapterSummary: { events: "林川进入第五格工位" },
+      }),
+    });
+    expect(stringCommit.isError).toBe(false);
+
+    // 4. patches / runtimeStateDelta corruption + JSON string fallback
+    const corruptedPatches = await callTool("inkos_patch_chapter", {
+      bookId,
+      chapterNumber: 1,
+      patches: [null],
+    });
+    expect(corruptedPatches.isError).toBe(true);
+    expect(corruptedPatches.payload.code).toBe("CORRUPTED_NESTED_ARGUMENT");
+
+    const stringPatch = await callTool("inkos_patch_chapter", {
+      bookId,
+      chapterNumber: 1,
+      patches: JSON.stringify([{ targetText: "第五格工位", replacementText: "五号工位" }]),
+      runtimeStateDelta: JSON.stringify({
+        chapter: 1,
+        factOps: { upsert: [{ subject: "林川", predicate: "位置", object: "五号工位" }], expire: [] },
+        chapterSummary: { events: "林川进入五号工位" },
+      }),
+    });
+    expect(stringPatch.isError).toBe(false);
+
+    // 5. deltas corruption ([null, null], [1, 2, 3], []) -> CORRUPTED_NESTED_ARGUMENT
+    for (const bad of [[null, null], [1, 2, 3], []]) {
+      const res = await callTool("inkos_apply_state_delta", { bookId, deltas: bad });
+      expect(res.isError).toBe(true);
+      expect(res.payload.code).toBe("CORRUPTED_NESTED_ARGUMENT");
+    }
+
+    // 6. delta & deltas as JSON strings -> succeed
+    const stringDelta = await callTool("inkos_apply_state_delta", {
+      bookId,
+      delta: JSON.stringify({
+        chapter: 1,
+        factOps: { upsert: [{ subject: "林川", predicate: "位置", object: "档案桌" }], expire: [] },
+        chapterSummary: { events: "转移至档案桌" },
+      }),
+    });
+    expect(stringDelta.isError).toBe(false);
+
+    const stringDeltas = await callTool("inkos_apply_state_delta", {
+      bookId,
+      deltas: JSON.stringify([
+        {
+          chapter: 1,
+          factOps: { upsert: [{ subject: "林川", predicate: "位置", object: "大厅" }], expire: [] },
+          chapterSummary: { events: "回到大厅" },
+        },
+      ]),
+    });
+    expect(stringDeltas.isError).toBe(false);
+
+    // 7. minChapterLength/maxChapterLength clear via 0 and reject negative
+    const setBounds = await callTool("inkos_update_book_config", {
+      bookId,
+      minChapterLength: 2000,
+      maxChapterLength: 8000,
+    });
+    expect(setBounds.isError).toBe(false);
+    expect((setBounds.payload.book as BookConfig).minChapterLength).toBe(2000);
+
+    const clearBounds = await callTool("inkos_update_book_config", {
+      bookId,
+      minChapterLength: 0,
+      maxChapterLength: 0,
+    });
+    expect(clearBounds.isError).toBe(false);
+    expect((clearBounds.payload.book as BookConfig).minChapterLength).toBeUndefined();
+    expect((clearBounds.payload.book as BookConfig).maxChapterLength).toBeUndefined();
+
+    const negBounds = await callTool("inkos_update_book_config", {
+      bookId,
+      minChapterLength: -10,
+    });
+    expect(negBounds.isError).toBe(true);
+    expect(negBounds.payload.code).toBe("INVALID_ARGUMENTS");
+  });
 });

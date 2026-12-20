@@ -30,7 +30,7 @@ node packages/cli/dist/index.js mcp install-antigravity --project "D:/path/to/yo
 ```
 
 该命令会自动：
-1. 合并写入 `~/.gemini/config/mcp_config.json`（保留已有的其他 MCP 服务器配置）；
+1. 合并写入 `~/.gemini/config/mcp_config.json`（保留已有的其他 MCP 服务器配置），并默认对 8 个高频核心工具启用 `"eager": true` 急加载（绕过 Antigravity 懒加载 `call_mcp_tool` 无类型嵌套参数损坏与 400 风险；如需强制懒加载可加 `--tool-loading lazy`）；
 2. 安装配套 Skill 到 `~/.gemini/config/skills/inkos-writing/SKILL.md`（加 `--no-skill` 可跳过）。
 
 ### 方式 B：打印配置手动粘贴
@@ -38,6 +38,8 @@ node packages/cli/dist/index.js mcp install-antigravity --project "D:/path/to/yo
 ```bash
 node packages/cli/dist/index.js mcp print-config --project "D:/path/to/your-novel-project"
 ```
+
+> 兼容说明：即使在懒加载宿主下，InkOS MCP 服务端对所有嵌套参数（`runtimeStateDelta`、`deltas`、`delta`、`patches`、`bookRulesData`）均同时支持原生 JSON 对象/数组与 JSON 字符串兜底，并在检测到宿主参数损坏（如 `null`、`[null, ...]`、`[1, 2, ...]`）时立刻返回 `CORRUPTED_NESTED_ARGUMENT` 阻止静默丢状态。
 
 安装完成后，重新打开 Antigravity 会话即可使用。
 

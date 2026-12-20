@@ -45,53 +45,50 @@ const SERVER_INSTRUCTIONS = [
   "InkOS MCP server connects Antigravity to local InkOS novel workspaces.",
   "Preferred zero-LLM workflow (uses Antigravity's own model, no external InkOS API key needed):",
   "1. Call inkos_list_works or inkos_get_book_context to inspect progress, control docs, active facts, pending hooks, and recent chapters.",
-  "2. Check progress.pendingProjectionChapter before writing new chapters. If a chapter has a pending/degraded projection, inspect it with inkos_read_chapter + inkos_inspect_state(snapshotChapter: N-1) and repair with inkos_apply_state_delta.",
+  "2. Check progress.pendingProjectionChapter before writing new chapters. If a chapter has a pending/degraded projection, inspect it with inkos_read_chapter + inkos_inspect_state(snapshotChapter: N-1) and repair with inkos_apply_state_delta(deltas: [...]).",
   "3. Write or revise prose directly in Antigravity, then persist atomically via inkos_commit_chapter (new chapter + RuntimeStateDelta), inkos_patch_chapter (multi-patch spot-fix), inkos_replace_chapter, inkos_update_truth_file, inkos_update_book_config, or inkos_export_book.",
+  "4. Run inkos_apply_state_delta or book_rules.md updates in their own turn (avoid mixing deeply nested payloads with large parallel batches). Nested params (runtimeStateDelta, deltas, delta, patches, bookRulesData) also accept JSON-encoded strings as a lazy-mode fallback.",
   "Optional pipeline workflow: if the InkOS workspace has its own LLM API key configured, inkos_pipeline_* tools delegate writing, revision, continuity review, or state resync to InkOS's internal multi-agent pipeline.",
   "All tools accept an optional projectRoot parameter to target any InkOS workspace directory.",
 ].join("\n");
 
 const PROJECT_ROOT_PROP = {
   type: "string",
-  description: "Optional path to the InkOS project root directory (defaults to the server's --project or working directory).",
+  description: "Optional InkOS project root path.",
 };
 
 const BOOK_ID_PROP = {
   type: "string",
-  description: "Longform book/work ID. Optional when the project contains only one longform book.",
+  description: "Book/work ID (optional if only one book).",
 };
 
 const STATE_DELTA_SCHEMA = {
   type: "object",
-  description: "Structured narrative state delta for one chapter. Updates facts, hooks, and chapter summary deterministically.",
   properties: {
-    chapter: { type: "integer", minimum: 1, description: "Chapter number this delta applies to." },
+    chapter: { type: "integer" },
     factOps: {
       type: "object",
-      description: "Fact mutations established by this chapter.",
       properties: {
         upsert: {
           type: "array",
-          description: "New or updated facts established in this chapter (same subject+predicate automatically supersedes prior active fact).",
           items: {
             type: "object",
             properties: {
-              subject: { type: "string", minLength: 1 },
-              predicate: { type: "string", minLength: 1 },
-              object: { type: "string", minLength: 1 },
+              subject: { type: "string" },
+              predicate: { type: "string" },
+              object: { type: "string" },
             },
             required: ["subject", "predicate", "object"],
           },
         },
         expire: {
           type: "array",
-          description: "Active baseline facts invalidated by this chapter. subject and predicate (and optional object) must exactly match an active baseline fact.",
           items: {
             type: "object",
             properties: {
-              subject: { type: "string", minLength: 1 },
-              predicate: { type: "string", minLength: 1 },
-              object: { type: "string", minLength: 1 },
+              subject: { type: "string" },
+              predicate: { type: "string" },
+              object: { type: "string" },
             },
             required: ["subject", "predicate"],
           },
@@ -100,40 +97,37 @@ const STATE_DELTA_SCHEMA = {
     },
     hookOps: {
       type: "object",
-      description: "Updates to existing registered hooks.",
       properties: {
         upsert: {
           type: "array",
-          description: "Full replacement records for existing hooks (existing hookId required; use newHookCandidates for brand-new hooks).",
           items: {
             type: "object",
             properties: {
-              hookId: { type: "string", minLength: 1 },
-              startChapter: { type: "integer", minimum: 0 },
-              type: { type: "string", minLength: 1 },
+              hookId: { type: "string" },
+              startChapter: { type: "integer" },
+              type: { type: "string" },
               status: { type: "string", enum: ["open", "progressing", "deferred", "resolved", "superseded"] },
-              lastAdvancedChapter: { type: "integer", minimum: 0 },
+              lastAdvancedChapter: { type: "integer" },
               expectedPayoff: { type: "string" },
               notes: { type: "string" },
-              dependsOn: { type: "array", items: { type: "string", minLength: 1 } },
+              dependsOn: { type: "array", items: { type: "string" } },
               paysOffInArc: { type: "string" },
             },
             required: ["hookId", "startChapter", "type", "status", "lastAdvancedChapter", "expectedPayoff", "notes"],
           },
         },
-        mention: { type: "array", items: { type: "string", minLength: 1 }, description: "Existing hook IDs merely recalled without advancing." },
-        resolve: { type: "array", items: { type: "string", minLength: 1 }, description: "Existing hook IDs resolved in this chapter." },
-        defer: { type: "array", items: { type: "string", minLength: 1 }, description: "Existing hook IDs explicitly deferred." },
+        mention: { type: "array", items: { type: "string" } },
+        resolve: { type: "array", items: { type: "string" } },
+        defer: { type: "array", items: { type: "string" } },
       },
     },
     newHookCandidates: {
       type: "array",
-      description: "Brand-new unresolved plot promises introduced in this chapter (InkOS assigns canonical hook IDs).",
       items: {
         type: "object",
         properties: {
-          type: { type: "string", minLength: 1 },
-          expectedPayoff: { type: "string", minLength: 1, description: "Timing or expected payoff (e.g. immediate, near-term, mid-arc, slow-burn, endgame)." },
+          type: { type: "string" },
+          expectedPayoff: { type: "string" },
           notes: { type: "string" },
         },
         required: ["type", "expectedPayoff", "notes"],
@@ -141,10 +135,9 @@ const STATE_DELTA_SCHEMA = {
     },
     chapterSummary: {
       type: "object",
-      description: "One-row structured summary appended to story/chapter_summaries.md.",
       properties: {
-        chapter: { type: "integer", minimum: 1 },
-        title: { type: "string", minLength: 1 },
+        chapter: { type: "integer" },
+        title: { type: "string" },
         characters: { type: "string" },
         events: { type: "string" },
         stateChanges: { type: "string" },
@@ -155,6 +148,37 @@ const STATE_DELTA_SCHEMA = {
       required: ["events"],
     },
   },
+};
+
+const BOOK_RULES_DATA_SCHEMA = {
+  type: "object",
+  description: "Required for book_rules.md to sync story/book_rules.json (also accepts JSON string).",
+  properties: {
+    version: { type: "string" },
+    protagonist: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        personalityLock: { type: "array", items: { type: "string" } },
+        behavioralConstraints: { type: "array", items: { type: "string" } },
+      },
+      required: ["name", "personalityLock", "behavioralConstraints"],
+    },
+    genreLock: {
+      type: "object",
+      properties: {
+        primary: { type: "string" },
+        forbidden: { type: "array", items: { type: "string" } },
+      },
+      required: ["primary", "forbidden"],
+    },
+    narrativePerson: { type: "string" },
+    prohibitions: { type: "array", items: { type: "string" } },
+    enableFullCastTracking: { type: "boolean" },
+    fanficMode: { type: "string" },
+    allowedDeviations: { type: "array", items: { type: "string" } },
+  },
+  required: ["prohibitions", "enableFullCastTracking", "allowedDeviations"],
 };
 
 interface RegisteredTool {
@@ -170,6 +194,113 @@ export interface InkosMcpServer {
     readonly stdout?: Writable;
     readonly stderr?: Writable;
   }) => Promise<void>;
+}
+
+function describeRuntimeValue(value: unknown): string {
+  if (value === null) return "null";
+  if (value === undefined) return "undefined";
+  if (Array.isArray(value)) {
+    const sample = value.slice(0, 4).map((item) => (item === null ? "null" : typeof item)).join(", ");
+    return `array(${value.length}: [${sample}${value.length > 4 ? ", ..." : ""}])`;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length <= 24 ? `string(${JSON.stringify(trimmed)})` : `string(${value.length} chars)`;
+  }
+  return `${typeof value}(${String(value)})`;
+}
+
+function corruptedNestedArgError(label: string, value: unknown): InkosMcpOperationError {
+  return new InkosMcpOperationError(
+    "CORRUPTED_NESTED_ARGUMENT",
+    `Parameter "${label}" received corrupted value ${describeRuntimeValue(value)} (likely host nested-argument serialization corruption under lazy call_mcp_tool). Do NOT retry the same batched call: pass "${label}" as a JSON-encoded string, run this tool alone without parallel tool calls, or enable eager loading for InkOS in mcp_config.json.`,
+    { parameter: label, received: describeRuntimeValue(value) },
+  );
+}
+
+function parseStructuredObject(
+  value: unknown,
+  label: string,
+  options: { readonly required: boolean },
+): Record<string, unknown> | undefined {
+  if (value === undefined) {
+    if (options.required) {
+      throw new InkosMcpOperationError("INVALID_ARGUMENTS", `Parameter "${label}" is required and must be an object (or JSON object string).`);
+    }
+    return undefined;
+  }
+  if (value === null || typeof value === "boolean" || typeof value === "number" || Array.isArray(value)) {
+    throw corruptedNestedArgError(label, value);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      throw corruptedNestedArgError(label, value);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (error) {
+      throw new InkosMcpOperationError(
+        "INVALID_ARGUMENTS",
+        `Parameter "${label}" JSON string failed to parse: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw corruptedNestedArgError(label, parsed);
+    }
+    return parsed as Record<string, unknown>;
+  }
+  if (typeof value === "object") {
+    return value as Record<string, unknown>;
+  }
+  throw corruptedNestedArgError(label, value);
+}
+
+function parseStructuredObjectArray(
+  value: unknown,
+  label: string,
+  options: { readonly required: boolean; readonly nonEmpty?: boolean },
+): Record<string, unknown>[] | undefined {
+  if (value === undefined) {
+    if (options.required) {
+      throw new InkosMcpOperationError("INVALID_ARGUMENTS", `Parameter "${label}" is required and must be an array of objects (or JSON array string).`);
+    }
+    return undefined;
+  }
+  if (value === null || typeof value === "boolean" || typeof value === "number") {
+    throw corruptedNestedArgError(label, value);
+  }
+  let rawArray: unknown = value;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      throw corruptedNestedArgError(label, value);
+    }
+    try {
+      rawArray = JSON.parse(trimmed);
+    } catch (error) {
+      throw new InkosMcpOperationError(
+        "INVALID_ARGUMENTS",
+        `Parameter "${label}" JSON string failed to parse: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  if (!Array.isArray(rawArray)) {
+    throw corruptedNestedArgError(label, rawArray);
+  }
+  if (options.nonEmpty && rawArray.length === 0) {
+    throw corruptedNestedArgError(label, rawArray);
+  }
+  return rawArray.map((item, idx) => {
+    if (typeof item === "string") {
+      return parseStructuredObject(item, `${label}[${idx}]`, { required: true })!;
+    }
+    if (item === null || typeof item !== "object" || Array.isArray(item)) {
+      throw corruptedNestedArgError(`${label}[${idx}]`, item);
+    }
+    return item as Record<string, unknown>;
+  });
 }
 
 function asRecord(value: unknown, label = "arguments"): Record<string, unknown> {
@@ -299,7 +430,7 @@ export function createInkosMcpServer(options: InkosMcpServerOptions): InkosMcpSe
     {
       definition: {
         name: "inkos_list_works",
-        description: "List all InkOS Works in a project root, including chapter counts, state projection progress, and any degraded/pending projection chapters.",
+        description: "List InkOS works with chapter counts, projection progress, and pending/degraded chapters.",
         inputSchema: {
           type: "object",
           properties: {
@@ -314,17 +445,17 @@ export function createInkosMcpServer(options: InkosMcpServerOptions): InkosMcpSe
     {
       definition: {
         name: "inkos_get_book_context",
-        description: "Load a complete authoring context pack for a longform book in one call: book config, chapter progress, pending state projection gaps, author_intent, current_focus, active facts, pending hooks, chapter summaries, core canon docs, and recent chapter prose.",
+        description: "Load authoring context pack: book config, progress, control docs, active facts, pending hooks, summaries, core canon, and recent chapters.",
         inputSchema: {
           type: "object",
           properties: {
             projectRoot: PROJECT_ROOT_PROP,
             bookId: BOOK_ID_PROP,
-            includeCoreCanon: { type: "boolean", description: "Include book_rules, story_frame, volume_map, style_guide, parent_canon, fanfic_canon when present (default: true)." },
-            includeStoryFiles: { type: "array", items: { type: "string" }, description: "Additional story/ relative file paths to inline (e.g. roles/主要角色/主角.md)." },
-            recentChapterCount: { type: "integer", minimum: 0, maximum: 5, description: "How many latest chapters' full prose to inline (default: 1, max: 5)." },
-            includeHistoricalFacts: { type: "boolean", description: "Include expired historical facts alongside active facts (default: false)." },
-            includeClosedHooks: { type: "boolean", description: "Include resolved/superseded hooks alongside active hooks (default: false)." },
+            includeCoreCanon: { type: "boolean", description: "Include book_rules/story_frame/volume_map/style_guide (default: true)." },
+            includeStoryFiles: { type: "array", items: { type: "string" }, description: "Extra story/ relative paths to inline." },
+            recentChapterCount: { type: "integer", minimum: 0, maximum: 5, description: "Latest chapters to inline (default: 1, max: 5)." },
+            includeHistoricalFacts: { type: "boolean", description: "Include expired facts (default: false)." },
+            includeClosedHooks: { type: "boolean", description: "Include resolved/superseded hooks (default: false)." },
           },
         },
         annotations: { title: "Get Book Context", readOnlyHint: true, idempotentHint: true },
@@ -341,14 +472,14 @@ export function createInkosMcpServer(options: InkosMcpServerOptions): InkosMcpSe
     {
       definition: {
         name: "inkos_read_chapter",
-        description: "Read a persisted chapter's full markdown text, index metadata, observations, measured length, and optional archived version history.",
+        description: "Read a chapter's full markdown, index metadata, observations, length, and optional archived versions.",
         inputSchema: {
           type: "object",
           properties: {
             projectRoot: PROJECT_ROOT_PROP,
             bookId: BOOK_ID_PROP,
-            chapterNumber: { type: "integer", minimum: 1, description: "Chapter number to read." },
-            includeVersions: { type: "boolean", description: "Include archived chapter version list (default: false)." },
+            chapterNumber: { type: "integer", minimum: 1 },
+            includeVersions: { type: "boolean", description: "Include archived version list (default: false)." },
           },
           required: ["chapterNumber"],
         },
@@ -382,14 +513,14 @@ export function createInkosMcpServer(options: InkosMcpServerOptions): InkosMcpSe
     {
       definition: {
         name: "inkos_inspect_state",
-        description: "Inspect live or historical snapshot runtime state (manifest, active/historical facts, hooks, chapter summaries), run deterministic invariant validation, and detect pending state projection gaps.",
+        description: "Inspect live or snapshotChapter runtime state (manifest, facts, hooks, summaries), run invariant validation, and detect pending gaps.",
         inputSchema: {
           type: "object",
           properties: {
             projectRoot: PROJECT_ROOT_PROP,
             bookId: BOOK_ID_PROP,
-            snapshotChapter: { type: "integer", minimum: 0, description: "Optional historical snapshot chapter number (e.g. N-1 when repairing chapter N). Omit for live state." },
-            includeHistoricalFacts: { type: "boolean", description: "Include expired historical facts (default: false)." },
+            snapshotChapter: { type: "integer", minimum: 0, description: "Historical snapshot N (omit for live state)." },
+            includeHistoricalFacts: { type: "boolean", description: "Include expired facts (default: false)." },
           },
         },
         annotations: { title: "Inspect Runtime State", readOnlyHint: true, idempotentHint: true },
@@ -405,18 +536,18 @@ export function createInkosMcpServer(options: InkosMcpServerOptions): InkosMcpSe
     {
       definition: {
         name: "inkos_commit_chapter",
-        description: "Atomically commit a brand-new next chapter authored by Antigravity together with its RuntimeStateDelta. Renders canonical heading, counts length, validates and projects facts/hooks/summaries into story/state/, story/*.md, story/snapshots/<N>, chapters/index.json, and work.json. Zero external LLM calls.",
+        description: "Atomically commit the next unwritten chapter + RuntimeStateDelta into chapters/, story/state/, story/snapshots/<N>, and work.json.",
         inputSchema: {
           type: "object",
           properties: {
             projectRoot: PROJECT_ROOT_PROP,
             bookId: BOOK_ID_PROP,
-            chapterNumber: { type: "integer", minimum: 1, description: "Must equal the next unwritten chapter number." },
-            title: { type: "string", minLength: 1, description: "Chapter title (without '# 第N章' prefix)." },
-            content: { type: "string", minLength: 1, description: "Full chapter prose." },
+            chapterNumber: { type: "integer", minimum: 1, description: "Next unwritten chapter number." },
+            title: { type: "string", description: "Chapter title (without '# 第N章')." },
+            content: { type: "string", description: "Full chapter prose." },
             runtimeStateDelta: STATE_DELTA_SCHEMA,
-            allowNewHooks: { type: "boolean", description: "Allow newHookCandidates (default: true)." },
-            ignoreLengthBounds: { type: "boolean", description: "Bypass explicit minChapterLength/maxChapterLength guard if true (default: false)." },
+            allowNewHooks: { type: "boolean" },
+            ignoreLengthBounds: { type: "boolean" },
           },
           required: ["chapterNumber", "title", "content", "runtimeStateDelta"],
         },
@@ -427,7 +558,7 @@ export function createInkosMcpServer(options: InkosMcpServerOptions): InkosMcpSe
         chapterNumber: requiredInt(args, "chapterNumber"),
         title: requiredString(args, "title"),
         content: requiredString(args, "content"),
-        runtimeStateDelta: asRecord(args.runtimeStateDelta, "runtimeStateDelta") as HostStateDeltaInput,
+        runtimeStateDelta: parseStructuredObject(args.runtimeStateDelta, "runtimeStateDelta", { required: true }) as HostStateDeltaInput,
         allowNewHooks: optionalBoolean(args, "allowNewHooks"),
         ignoreLengthBounds: optionalBoolean(args, "ignoreLengthBounds"),
       }),
@@ -435,22 +566,20 @@ export function createInkosMcpServer(options: InkosMcpServerOptions): InkosMcpSe
     {
       definition: {
         name: "inkos_patch_chapter",
-        description: "Apply one or more exact, unique spot-fix replacements to an existing chapter atomically. Archives the previous chapter version, recalculates word count, syncs work.json, and optionally updates the chapter's RuntimeStateDelta in the same transaction. Zero external LLM calls.",
+        description: "Atomically apply exact unique text patches to an existing chapter, archive previous version, sync work.json, and optionally apply runtimeStateDelta.",
         inputSchema: {
           type: "object",
           properties: {
             projectRoot: PROJECT_ROOT_PROP,
             bookId: BOOK_ID_PROP,
-            chapterNumber: { type: "integer", minimum: 1, description: "Existing chapter number to patch." },
+            chapterNumber: { type: "integer", minimum: 1 },
             patches: {
               type: "array",
-              minItems: 1,
-              description: "Ordered list of exact unique text replacements.",
               items: {
                 type: "object",
                 properties: {
-                  targetText: { type: "string", minLength: 1, description: "Exact, unique substring in the chapter." },
-                  replacementText: { type: "string", description: "Replacement text." },
+                  targetText: { type: "string" },
+                  replacementText: { type: "string" },
                 },
                 required: ["targetText", "replacementText"],
               },
@@ -463,12 +592,8 @@ export function createInkosMcpServer(options: InkosMcpServerOptions): InkosMcpSe
         annotations: { title: "Patch Chapter Text", readOnlyHint: false, destructiveHint: false },
       },
       handler: async (args) => {
-        const rawPatches = args.patches;
-        if (!Array.isArray(rawPatches) || rawPatches.length === 0) {
-          throw new InkosMcpOperationError("INVALID_ARGUMENTS", 'Parameter "patches" must be a non-empty array.');
-        }
-        const patches = rawPatches.map((item, idx) => {
-          const rec = asRecord(item, `patches[${idx}]`);
+        const rawPatches = parseStructuredObjectArray(args.patches, "patches", { required: true, nonEmpty: true })!;
+        const patches = rawPatches.map((rec, idx) => {
           const targetText = requiredString(rec, "targetText");
           const replacementText = optionalString(rec, "replacementText");
           if (replacementText === undefined) {
@@ -480,9 +605,7 @@ export function createInkosMcpServer(options: InkosMcpServerOptions): InkosMcpSe
           bookId: optionalString(args, "bookId"),
           chapterNumber: requiredInt(args, "chapterNumber"),
           patches,
-          runtimeStateDelta: args.runtimeStateDelta !== undefined
-            ? asRecord(args.runtimeStateDelta, "runtimeStateDelta") as HostStateDeltaInput
-            : undefined,
+          runtimeStateDelta: parseStructuredObject(args.runtimeStateDelta, "runtimeStateDelta", { required: false }) as HostStateDeltaInput | undefined,
           allowNewHooks: optionalBoolean(args, "allowNewHooks"),
         });
       },
@@ -490,7 +613,7 @@ export function createInkosMcpServer(options: InkosMcpServerOptions): InkosMcpSe
     {
       definition: {
         name: "inkos_replace_chapter",
-        description: "Replace the full prose (and optionally title) of an existing chapter atomically. Archives the previous version, handles filename changes cleanly, syncs work.json, and optionally applies an updated RuntimeStateDelta. Zero external LLM calls.",
+        description: "Replace the full prose (and optionally title) of an existing chapter atomically. Archives the previous version, handles filename changes cleanly, syncs work.json, and optionally applies an updated RuntimeStateDelta.",
         inputSchema: {
           type: "object",
           properties: {
@@ -498,7 +621,7 @@ export function createInkosMcpServer(options: InkosMcpServerOptions): InkosMcpSe
             bookId: BOOK_ID_PROP,
             chapterNumber: { type: "integer", minimum: 1 },
             title: { type: "string", description: "Optional updated chapter title." },
-            content: { type: "string", minLength: 1, description: "Complete replacement chapter prose." },
+            content: { type: "string", description: "Complete replacement chapter prose." },
             runtimeStateDelta: STATE_DELTA_SCHEMA,
             allowNewHooks: { type: "boolean" },
           },
@@ -511,54 +634,52 @@ export function createInkosMcpServer(options: InkosMcpServerOptions): InkosMcpSe
         chapterNumber: requiredInt(args, "chapterNumber"),
         title: optionalString(args, "title"),
         content: requiredString(args, "content"),
-        runtimeStateDelta: args.runtimeStateDelta !== undefined
-          ? asRecord(args.runtimeStateDelta, "runtimeStateDelta") as HostStateDeltaInput
-          : undefined,
+        runtimeStateDelta: parseStructuredObject(args.runtimeStateDelta, "runtimeStateDelta", { required: false }) as HostStateDeltaInput | undefined,
         allowNewHooks: optionalBoolean(args, "allowNewHooks"),
       }),
     },
     {
       definition: {
         name: "inkos_apply_state_delta",
-        description: "Deterministically apply or rebuild one or more consecutive chapters' RuntimeStateDelta from snapshot (first - 1), updating story/snapshots/<N>, live story/state/*.json + story/*.md, clearing degraded pendingStateProjection flags, and syncing work.json. Zero external LLM calls.",
+        description: "Deterministically apply/rebuild 1 or more consecutive chapter RuntimeStateDeltas from snapshot (first - 1), updating snapshots, live state, projections, and work.json. Prefer deltas: [{ chapter, ... }].",
         inputSchema: {
           type: "object",
           properties: {
             projectRoot: PROJECT_ROOT_PROP,
             bookId: BOOK_ID_PROP,
-            delta: STATE_DELTA_SCHEMA,
             deltas: {
               type: "array",
-              minItems: 1,
               items: STATE_DELTA_SCHEMA,
-              description: "Consecutive ascending deltas for multi-chapter replay (use instead of single delta when replaying multiple chapters).",
+              description: "1 or more consecutive ascending chapter deltas.",
             },
-            allowNewHooks: { type: "boolean", description: "Allow newHookCandidates (default: true)." },
+            delta: {
+              type: "string",
+              description: "Optional JSON-encoded single delta fallback (prefer typed deltas array).",
+            },
+            allowNewHooks: { type: "boolean" },
           },
         },
         annotations: { title: "Apply State Delta", readOnlyHint: false, destructiveHint: false },
       },
       handler: async (args) => applyHostStateDeltas(await rootOf(args), {
         bookId: optionalString(args, "bookId"),
-        delta: args.delta !== undefined ? asRecord(args.delta, "delta") as HostStateDeltaInput : undefined,
-        deltas: Array.isArray(args.deltas)
-          ? args.deltas.map((item, idx) => asRecord(item, `deltas[${idx}]`) as HostStateDeltaInput)
-          : undefined,
+        delta: parseStructuredObject(args.delta, "delta", { required: false }) as HostStateDeltaInput | undefined,
+        deltas: parseStructuredObjectArray(args.deltas, "deltas", { required: false, nonEmpty: true }) as HostStateDeltaInput[] | undefined,
         allowNewHooks: optionalBoolean(args, "allowNewHooks"),
       }),
     },
     {
       definition: {
         name: "inkos_update_truth_file",
-        description: "Update one allowlisted control, outline, canon, or role file under story/ (e.g. author_intent.md, current_focus.md, style_guide.md, outline/story_frame.md, outline/volume_map.md, roles/主要角色/<name>.md, book_rules.md) and sync work.json. Rejects derived projection markdown files.",
+        description: "Update one allowlisted truth file under story/ (author_intent.md, current_focus.md, style_guide.md, outline/*, roles/*, book_rules.md) and sync work.json. Rejects derived projection files.",
         inputSchema: {
           type: "object",
           properties: {
             projectRoot: PROJECT_ROOT_PROP,
             bookId: BOOK_ID_PROP,
-            fileName: { type: "string", minLength: 1, description: "Relative path under story/ (e.g. author_intent.md, current_focus.md, outline/volume_map.md)." },
+            fileName: { type: "string", description: "Relative path under story/ (e.g. current_focus.md, outline/volume_map.md)." },
             content: { type: "string", description: "Complete replacement markdown content." },
-            bookRulesData: { type: "object", description: "Required when updating book_rules.md so story/book_rules.json stays valid." },
+            bookRulesData: BOOK_RULES_DATA_SCHEMA,
           },
           required: ["fileName", "content"],
         },
@@ -568,7 +689,7 @@ export function createInkosMcpServer(options: InkosMcpServerOptions): InkosMcpSe
         bookId: optionalString(args, "bookId"),
         fileName: requiredString(args, "fileName"),
         content: optionalString(args, "content") ?? "",
-        bookRulesData: args.bookRulesData !== undefined ? asRecord(args.bookRulesData, "bookRulesData") : undefined,
+        bookRulesData: parseStructuredObject(args.bookRulesData, "bookRulesData", { required: false }),
       }),
     },
     {
@@ -580,23 +701,29 @@ export function createInkosMcpServer(options: InkosMcpServerOptions): InkosMcpSe
           properties: {
             projectRoot: PROJECT_ROOT_PROP,
             bookId: BOOK_ID_PROP,
-            title: { type: "string", minLength: 1 },
-            platform: { type: "string", minLength: 1 },
-            genre: { type: "string", minLength: 1 },
+            title: { type: "string" },
+            platform: { type: "string" },
+            genre: { type: "string" },
             status: { type: "string", enum: ["incubating", "outlining", "active", "paused", "completed", "dropped"] },
             targetChapters: { type: "integer", minimum: 1 },
             chapterWordCount: { type: "integer", minimum: 1 },
-            minChapterLength: { type: ["integer", "null"], minimum: 1, description: "Set explicit minimum chapter length, or null to clear." },
-            maxChapterLength: { type: ["integer", "null"], minimum: 1, description: "Set explicit maximum chapter length, or null to clear." },
+            minChapterLength: { type: "integer", minimum: 0, description: "Positive integer to set, or 0 to clear." },
+            maxChapterLength: { type: "integer", minimum: 0, description: "Positive integer to set, or 0 to clear." },
           },
         },
         annotations: { title: "Update Book Config", readOnlyHint: false, destructiveHint: false, idempotentHint: true },
       },
       handler: async (args) => {
-        const parseNullableInt = (key: string): number | null | undefined => {
+        const parseNullableLengthBound = (key: string): number | null | undefined => {
           if (args[key] === undefined) return undefined;
           if (args[key] === null) return null;
-          return optionalInt(args, key);
+          const num = optionalInt(args, key);
+          if (num === undefined) return undefined;
+          if (num === 0) return null;
+          if (num < 0) {
+            throw new InkosMcpOperationError("INVALID_ARGUMENTS", `Parameter "${key}" must be >= 0 (use 0 or null to clear).`);
+          }
+          return num;
         };
         const status = optionalString(args, "status") as
           | "incubating" | "outlining" | "active" | "paused" | "completed" | "dropped" | undefined;
@@ -608,8 +735,8 @@ export function createInkosMcpServer(options: InkosMcpServerOptions): InkosMcpSe
           status,
           targetChapters: optionalInt(args, "targetChapters"),
           chapterWordCount: optionalInt(args, "chapterWordCount"),
-          minChapterLength: parseNullableInt("minChapterLength"),
-          maxChapterLength: parseNullableInt("maxChapterLength"),
+          minChapterLength: parseNullableLengthBound("minChapterLength"),
+          maxChapterLength: parseNullableLengthBound("maxChapterLength"),
         });
       },
     },

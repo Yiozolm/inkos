@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { StateManager, createInitialRuntimeState, syncWorkSourceArtifacts, type BookConfig } from "@actalk/inkos-core";
 import {
+  DEFAULT_ANTIGRAVITY_EAGER_TOOLS,
   buildAntigravityMcpServerEntry,
   installAntigravityIntegration,
   mergeAntigravityMcpConfig,
@@ -44,10 +45,15 @@ describe("Antigravity MCP installer and CLI stdio server", () => {
       nodePath: "/usr/bin/node",
     });
 
+    const expectedEagerTools = Object.fromEntries(
+      DEFAULT_ANTIGRAVITY_EAGER_TOOLS.map((name) => [name, { eager: true }]),
+    );
+
     expect(installed.serverName).toBe("inkos");
     expect(installed.entry).toEqual({
       command: "/usr/bin/node",
       args: ["/abs/inkos/dist/index.js", "mcp", "--project", resolve(dir), "--no-pipeline"],
+      tools: expectedEagerTools,
     });
 
     const savedConfig = JSON.parse(await readFile(configPath, "utf-8")) as {
@@ -61,13 +67,21 @@ describe("Antigravity MCP installer and CLI stdio server", () => {
     const skillText = await readFile(installed.skillPath!, "utf-8");
     expect(skillText).toContain("name: inkos-writing");
     expect(skillText).toContain("inkos_commit_chapter");
+    expect(skillText).toContain("CORRUPTED_NESTED_ARGUMENT");
   });
 
-  it("supports --use-bin and rejects malformed existing mcp_config.json", () => {
-    const entry = buildAntigravityMcpServerEntry({ useBin: true, noPipeline: true });
-    expect(entry).toEqual({ command: "inkos", args: ["mcp", "--no-pipeline"] });
+  it("supports --use-bin, lazy loading override, and rejects malformed existing mcp_config.json", () => {
+    const eagerEntry = buildAntigravityMcpServerEntry({ useBin: true, noPipeline: true });
+    expect(eagerEntry).toEqual({
+      command: "inkos",
+      args: ["mcp", "--no-pipeline"],
+      tools: Object.fromEntries(DEFAULT_ANTIGRAVITY_EAGER_TOOLS.map((name) => [name, { eager: true }])),
+    });
 
-    expect(() => mergeAntigravityMcpConfig("{broken", "inkos", entry)).toThrow(/not valid JSON/i);
+    const lazyEntry = buildAntigravityMcpServerEntry({ useBin: true, noPipeline: true, toolLoading: "lazy" });
+    expect(lazyEntry).toEqual({ command: "inkos", args: ["mcp", "--no-pipeline"] });
+
+    expect(() => mergeAntigravityMcpConfig("{broken", "inkos", lazyEntry)).toThrow(/not valid JSON/i);
   });
 
   it("spawns `inkos mcp` over real stdio and answers initialize + tools/list + inkos_list_works", async () => {

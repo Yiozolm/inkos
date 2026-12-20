@@ -12,7 +12,14 @@ import {
   DEFAULT_ANTIGRAVITY_MCP_SERVER_NAME,
   buildAntigravityMcpServerEntry,
   installAntigravityIntegration,
+  type AntigravityToolLoading,
 } from "../mcp/antigravity.js";
+
+function parseToolLoadingOption(value: string | undefined): AntigravityToolLoading {
+  if (!value || value === "eager") return "eager";
+  if (value === "lazy") return "lazy";
+  throw new Error(`Invalid --tool-loading value "${value}". Expected "eager" or "lazy".`);
+}
 
 const require = createRequire(import.meta.url);
 const { version } = require("../../package.json") as { version: string };
@@ -77,15 +84,23 @@ mcpCommand
   .option("--project <dir>", "Optional default InkOS novel project directory")
   .option("--name <serverName>", "MCP server name in mcpServers", DEFAULT_ANTIGRAVITY_MCP_SERVER_NAME)
   .option("--no-pipeline", "Expose only zero-LLM deterministic tools")
+  .option("--tool-loading <mode>", 'Antigravity tool loading mode: "eager" (default, typed native core tools) or "lazy"', "eager")
   .option("--use-bin", 'Use "inkos" from PATH instead of pinning the current node binary and dist entrypoint')
-  .action((opts: { project?: string; name?: string; pipeline?: boolean; useBin?: boolean }) => {
-    const serverName = opts.name?.trim() || DEFAULT_ANTIGRAVITY_MCP_SERVER_NAME;
-    const entry = buildAntigravityMcpServerEntry({
-      projectRoot: opts.project,
-      noPipeline: opts.pipeline === false,
-      useBin: opts.useBin,
-    });
-    log(JSON.stringify({ mcpServers: { [serverName]: entry } }, null, 2));
+  .action((opts: { project?: string; name?: string; pipeline?: boolean; toolLoading?: string; useBin?: boolean }) => {
+    try {
+      const serverName = opts.name?.trim() || DEFAULT_ANTIGRAVITY_MCP_SERVER_NAME;
+      const toolLoading = parseToolLoadingOption(opts.toolLoading);
+      const entry = buildAntigravityMcpServerEntry({
+        projectRoot: opts.project,
+        noPipeline: opts.pipeline === false,
+        toolLoading,
+        useBin: opts.useBin,
+      });
+      log(JSON.stringify({ mcpServers: { [serverName]: entry } }, null, 2));
+    } catch (error) {
+      logError(`Failed to generate Antigravity config: ${error instanceof Error ? error.message : String(error)}`);
+      process.exit(1);
+    }
   });
 
 mcpCommand
@@ -96,6 +111,7 @@ mcpCommand
   .option("--config <path>", "Custom mcp_config.json path (defaults to ~/.gemini/config/mcp_config.json)")
   .option("--skill-dir <dir>", "Custom skill directory (defaults to ~/.gemini/config/skills/inkos-writing)")
   .option("--no-pipeline", "Expose only zero-LLM deterministic tools")
+  .option("--tool-loading <mode>", 'Antigravity tool loading mode: "eager" (default, typed native core tools) or "lazy"', "eager")
   .option("--no-skill", "Skip installing the companion inkos-writing Antigravity skill")
   .option("--use-bin", 'Use "inkos" from PATH instead of pinning the current node binary and dist entrypoint')
   .action(async (opts: {
@@ -104,20 +120,24 @@ mcpCommand
     config?: string;
     skillDir?: string;
     pipeline?: boolean;
+    toolLoading?: string;
     skill?: boolean;
     useBin?: boolean;
   }) => {
     try {
+      const toolLoading = parseToolLoadingOption(opts.toolLoading);
       const installed = await installAntigravityIntegration({
         projectRoot: opts.project,
         serverName: opts.name,
         configPath: opts.config,
         skillDir: opts.skillDir,
         noPipeline: opts.pipeline === false,
+        toolLoading,
         installSkill: opts.skill !== false,
         useBin: opts.useBin,
       });
-      log(`Registered MCP server "${installed.serverName}" in ${installed.configPath}`);
+      const eagerCount = installed.entry.tools ? Object.keys(installed.entry.tools).length : 0;
+      log(`Registered MCP server "${installed.serverName}" in ${installed.configPath} (tool loading: ${toolLoading}${eagerCount > 0 ? `, ${eagerCount} core tools eager` : ""})`);
       if (installed.skillPath) {
         log(`Installed companion Antigravity skill at ${installed.skillPath}`);
       }
