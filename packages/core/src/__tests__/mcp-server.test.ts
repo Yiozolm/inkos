@@ -212,12 +212,30 @@ describe("InkOS MCP Server", () => {
     expect((ch1Commit.payload.stateProjection as Record<string, unknown>).lastAppliedChapter).toBe(1);
     expect((await state.loadBookConfig(bookId)).status).toBe("active");
 
-    // Verify snapshot 1 and context pack
+    // Verify snapshot 1 and context pack (including structured bookRules)
+    const rulesUpdate = await callTool("inkos_update_truth_file", {
+      bookId,
+      fileName: "book_rules.md",
+      content: "# 本书规则\n\n冷峻职场悬疑，禁止超自然元素。",
+      bookRulesData: {
+        genreLock: { primary: "职场悬疑", forbidden: ["超自然元素", "后宫"] },
+        prohibitions: ["不得无铺垫翻盘"],
+        enableFullCastTracking: true,
+        allowedDeviations: ["允许双线插叙"],
+      },
+    });
+    expect(rulesUpdate.isError).toBe(false);
+
     const ctx = await callTool("inkos_get_book_context", { bookId, recentChapterCount: 1 });
     expect(ctx.isError).toBe(false);
     expect((ctx.payload.progress as Record<string, unknown>).nextChapterNumber).toBe(2);
     expect((ctx.payload.progress as Record<string, unknown>).pendingProjectionChapter).toBeNull();
     expect((ctx.payload.controlDocuments as Record<string, unknown>).authorIntent).toContain("复职与公开胜利");
+    expect((ctx.payload.bookRules as Record<string, unknown>)).toMatchObject({
+      genreLock: { primary: "职场悬疑", forbidden: ["超自然元素", "后宫"] },
+      prohibitions: ["不得无铺垫翻盘"],
+      allowedDeviations: ["允许双线插叙"],
+    });
 
     // 3. Simulate a degraded chapter 2 (prose saved on disk, state projection stuck at chapter 1)
     const now = new Date().toISOString();

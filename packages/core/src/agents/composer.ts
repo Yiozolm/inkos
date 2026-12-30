@@ -398,7 +398,7 @@ export class ComposerAgent extends BaseAgent {
     if (contextAllowance <= 0) return undefined;
     const complete = await collectSelectedContext(join(bookDir, "story"), plan, language,
       async request => request.candidates.map(candidate => candidate.source),
-      async request => request.candidates.map(candidate => candidate.id), checkpointChapter);
+      async request => request.candidates.map(candidate => candidate.id), checkpointChapter, true);
     const tokens = estimateSelectedContextTokens([...complete.entries, ...references]);
     if (tokens > contextAllowance) return undefined;
     recordExecutionEvidence("context-selection", {scope:"story_context",mode:"complete",estimatedTokens:tokens,budgetTokens:contextAllowance,
@@ -441,29 +441,39 @@ export class ComposerAgent extends BaseAgent {
 
   async selectOutlineSections(request: OutlineSectionSelectionRequest): Promise<ReadonlyArray<string>> {
     if (request.candidates.length <= 1) return request.candidates.map((candidate) => candidate.source);
-    const candidates = request.candidates.map((candidate) => [
-      `source_id: ${candidate.source}`,
-      `heading: ${candidate.heading}`,
-      candidate.excerpt,
-    ].join("\n")).join("\n\n");
-    return this.submitSelectedSources([
-      {
-        role: "system",
-        content: request.language === "en"
-          ? `Select the ${semanticCandidateLabel(request.kind, "en")} needed for the current chapter.`
-          : `选择当前章节需要的${semanticCandidateLabel(request.kind, "zh")}。`,
-      },
-      {
-        role: "user",
-        content: [
-          `File: ${request.fileName}`,
-          `Chapter: ${request.chapterNumber}`,
-          `Goal: ${request.goal}`,
-          "",
-          candidates,
-        ].join("\n"),
-      },
-    ], new Set(request.candidates.map((candidate) => candidate.source)), 1024);
+    const budget = semanticInputBudget(this.ctx.client, {
+      reservedOutputTokens: 1024,
+      promptOverheadTokens: 2048,
+    });
+    const groups = groupOutlineCandidates(request.candidates, budget);
+    const selected = new Set<string>();
+    for (const group of groups) {
+      const candidates = group.map((candidate) => [
+        `source_id: ${candidate.source}`,
+        `heading: ${candidate.heading}`,
+        candidate.excerpt,
+      ].join("\n")).join("\n\n");
+      const sources = await this.submitSelectedSources([
+        {
+          role: "system",
+          content: request.language === "en"
+            ? `Select the ${semanticCandidateLabel(request.kind, "en")} needed for the current chapter.`
+            : `选择当前章节需要的${semanticCandidateLabel(request.kind, "zh")}。`,
+        },
+        {
+          role: "user",
+          content: [
+            `File: ${request.fileName}`,
+            `Chapter: ${request.chapterNumber}`,
+            `Goal: ${request.goal}`,
+            "",
+            candidates,
+          ].join("\n"),
+        },
+      ], new Set(group.map((candidate) => candidate.source)), 1024);
+      for (const source of sources) selected.add(source);
+    }
+    return [...selected];
   }
 
   async selectReferenceSections(request: ReferenceSectionSelectionRequest): Promise<ReadonlyArray<string>> {
@@ -543,6 +553,33 @@ function semanticCandidateLabel(
   return "大纲段落";
 }
 
+function groupOutlineCandidates(
+  candidates: OutlineSectionSelectionRequest["candidates"],
+  budgetTokens: number | undefined,
+): Array<Array<OutlineSectionSelectionRequest["candidates"][number]>> {
+  if (candidates.length === 0) return [];
+  if (budgetTokens === undefined) return [[...candidates]];
+  const groups: Array<Array<OutlineSectionSelectionRequest["candidates"][number]>> = [];
+  let current: Array<OutlineSectionSelectionRequest["candidates"][number]> = [];
+  let currentTokens = 0;
+  for (const candidate of candidates) {
+    const tokens = estimateTextTokens([
+      candidate.source,
+      candidate.heading,
+      candidate.excerpt,
+    ].join("\n"));
+    if (current.length > 0 && currentTokens + tokens > budgetTokens) {
+      groups.push(current);
+      current = [];
+      currentTokens = 0;
+    }
+    current.push(candidate);
+    currentTokens += tokens;
+  }
+  if (current.length > 0) groups.push(current);
+  return groups;
+}
+
 interface MemorySelectionChunk {
   readonly selectionId: string;
   readonly candidate: MemorySemanticSelectionRequest["candidates"][number];
@@ -618,6 +655,7 @@ async function collectSelectedContext(
   outlineSectionSelector?: OutlineSectionSelector,
   memorySemanticSelector?: MemorySemanticSelector,
   checkpointChapter?: number,
+  includeAllCandidates = false,
 ): Promise<{
   readonly entries: ContextPackage["selectedContext"];
   readonly retrievalTrace: MemoryRetrievalTrace;
@@ -711,7 +749,9 @@ async function collectSelectedContext(
       bookDir: dirname(storyDir),
       chapterNumber: plan.intent.chapter,
       goal: retrievalHints.join("\n"),
-      semanticSelector: memorySemanticSelector, checkpointChapter,
+      semanticSelector: memorySemanticSelector,
+      checkpointChapter,
+      includeAllCandidates,
     });
     const referencedHookEntries = await buildReferencedHookEntries(
       plan,
@@ -770,7 +810,10 @@ async function selectCurrentStateEntries(params: {
   const bookDir = dirname(params.storyDir);
   const snapshot = params.checkpointChapter === undefined ? await loadRuntimeStateSnapshot(bookDir) :
     await loadRuntimeStateSnapshotAtChapter({bookDir, chapterNumber: params.checkpointChapter, language: params.language});
-  const candidates = snapshot.currentState.facts.map((fact, index) => ({
+  const activeFacts = snapshot.currentState.facts.filter(
+    (fact) => fact.validUntilChapter === null || fact.validUntilChapter >= snapshot.currentState.chapter,
+  );
+  const candidates = activeFacts.map((fact, index) => ({
     source: `runtime/current_state#${index + 1}-${slugifyAnchor(`${fact.subject}-${fact.predicate}`)}`,
     heading: `${fact.subject} / ${fact.predicate}`,
     excerpt: [

@@ -10,6 +10,12 @@ import { BookRulesDataToolSchema } from "../../agents/architect-tool.js";
 import { BookRulesSchema } from "../../models/book-rules.js";
 import { commitAtomicFileSet } from "../../utils/atomic-file-set.js";
 
+export const DERIVED_PROJECTION_FILE_NAMES = new Set([
+  "current_state.md",
+  "pending_hooks.md",
+  "chapter_summaries.md",
+]);
+
 const SAFE_TRUTH_FLAT_FILE_NAMES = new Set([
   "author_intent.md",
   "current_focus.md",
@@ -17,9 +23,6 @@ const SAFE_TRUTH_FLAT_FILE_NAMES = new Set([
   "style_guide.md",
   "parent_canon.md",
   "fanfic_canon.md",
-  "current_state.md",
-  "pending_hooks.md",
-  "chapter_summaries.md",
 ]);
 
 const SAFE_TRUTH_OUTLINE_FILE_NAMES = new Set([
@@ -41,6 +44,12 @@ export function assertSafeTruthFileName(fileName: string): string {
     || withExtension.includes("..")
   ) {
     throw new Error(`Invalid truth file name: ${JSON.stringify(fileName)}`);
+  }
+  if (DERIVED_PROJECTION_FILE_NAMES.has(lower)) {
+    throw Object.assign(
+      new Error(`"${lower}" is a derived projection generated from story/state/*.json and cannot be overwritten directly. Update runtime state via RuntimeStateDelta or resync_chapter_state.`),
+      { code: "DERIVED_PROJECTION_READ_ONLY" },
+    );
   }
   if (SAFE_TRUTH_FLAT_FILE_NAMES.has(lower)) return lower;
   if (SAFE_TRUTH_OUTLINE_FILE_NAMES.has(lower)) return lower;

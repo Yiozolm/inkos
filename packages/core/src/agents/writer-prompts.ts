@@ -19,8 +19,11 @@ export function buildWriterSystemPrompt(
         `Write one chapter for the active ${book.genre} Work on ${book.platform} using the activated professional Skills.`,
         governedContract("en"),
         lengthContract(resolvedLength, "en"),
+        genreLockContract(bookRules, "en"),
         narrativePersonContract(bookRules, "en"),
         protagonistContract(bookRules, "en"),
+        prohibitionsContract(bookRules, "en"),
+        fanficAndDeviationsContract(bookRules, "en"),
         authorityBlock("Book rules", bookRulesBody),
         authorityBlock("Style guide", styleGuide),
       ]
@@ -28,8 +31,11 @@ export function buildWriterSystemPrompt(
         `按已激活的专业 Skill 为当前${book.genre}作品写一章。平台：${book.platform}。`,
         governedContract("zh"),
         lengthContract(resolvedLength, "zh"),
+        genreLockContract(bookRules, "zh"),
         narrativePersonContract(bookRules, "zh"),
         protagonistContract(bookRules, "zh"),
+        prohibitionsContract(bookRules, "zh"),
+        fanficAndDeviationsContract(bookRules, "zh"),
         authorityBlock("本书规则", bookRulesBody),
         authorityBlock("文风指南", styleGuide),
       ];
@@ -50,6 +56,17 @@ function lengthContract(spec: LengthSpec, language: "zh" | "en"): string {
     : `## 字数\n用户目标：${spec.target} 字。保持场景完整，不要机械注水或裁切。`;
 }
 
+function genreLockContract(bookRules: BookRules | null, language: "zh" | "en"): string {
+  const lock = bookRules?.genreLock;
+  if (!lock) return "";
+  const separator = language === "en" ? "; " : "；";
+  const forbidden = lock.forbidden.join(separator);
+  if (language === "en") {
+    return `## Genre lock\nPrimary genre: ${lock.primary}\nForbidden tropes/genres: ${forbidden || "(none)"}`;
+  }
+  return `## 题材锁定\n主题材：${lock.primary}\n禁止偏移/禁忌元素：${forbidden || "（无）"}`;
+}
+
 function narrativePersonContract(bookRules: BookRules | null, language: "zh" | "en"): string {
   const person = bookRules?.narrativePerson;
   if (!person) return "";
@@ -63,10 +80,36 @@ function protagonistContract(bookRules: BookRules | null, language: "zh" | "en")
   const separator = language === "en" ? ", " : "、";
   const locks = protagonist.personalityLock.join(separator);
   const boundaries = protagonist.behavioralConstraints.join(language === "en" ? "; " : "；");
+  return language === "en"
+    ? `## Protagonist authority\nName: ${protagonist.name}\nPersonality: ${locks || "(none)"}\nBehavioral constraints: ${boundaries || "(none)"}`
+    : `## 主角权威\n名字：${protagonist.name}\n性格锁：${locks || "（无）"}\n行为约束：${boundaries || "（无）"}`;
+}
+
+function prohibitionsContract(bookRules: BookRules | null, language: "zh" | "en"): string {
+  if (!bookRules || bookRules.prohibitions.length === 0) return "";
   const prohibitions = bookRules.prohibitions.join(language === "en" ? "; " : "；");
   return language === "en"
-    ? `## Protagonist authority\nName: ${protagonist.name}\nPersonality: ${locks || "(none)"}\nBehavioral constraints: ${boundaries || "(none)"}\nBook prohibitions: ${prohibitions || "(none)"}`
-    : `## 主角权威\n名字：${protagonist.name}\n性格锁：${locks || "（无）"}\n行为约束：${boundaries || "（无）"}\n本书禁忌：${prohibitions || "（无）"}`;
+    ? `## Book prohibitions\n${prohibitions}`
+    : `## 本书禁忌\n${prohibitions}`;
+}
+
+function fanficAndDeviationsContract(bookRules: BookRules | null, language: "zh" | "en"): string {
+  if (!bookRules) return "";
+  const hasFanficMode = Boolean(bookRules.fanficMode);
+  const hasDeviations = bookRules.allowedDeviations.length > 0;
+  if (!hasFanficMode && !hasDeviations) return "";
+  const separator = language === "en" ? "; " : "；";
+  const lines: string[] = [];
+  if (language === "en") {
+    lines.push("## Canon & deviation boundaries");
+    if (bookRules.fanficMode) lines.push(`Fanfic mode: ${bookRules.fanficMode}`);
+    if (hasDeviations) lines.push(`Allowed deviations: ${bookRules.allowedDeviations.join(separator)}`);
+  } else {
+    lines.push("## 正典与允许偏离边界");
+    if (bookRules.fanficMode) lines.push(`同人模式：${bookRules.fanficMode}`);
+    if (hasDeviations) lines.push(`允许偏离项：${bookRules.allowedDeviations.join(separator)}`);
+  }
+  return lines.join("\n");
 }
 
 function authorityBlock(title: string, body: string | undefined): string {

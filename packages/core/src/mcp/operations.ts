@@ -580,6 +580,19 @@ export async function getBookContext(
     }),
   );
 
+  let structuredBookRules: ReturnType<typeof BookRulesSchema.parse> | null = null;
+  if (input.includeCoreCanon ?? true) {
+    const rawRulesJson = await readTextIfPresent(safeChildPath(bookDir, "story/book_rules.json"));
+    if (rawRulesJson) {
+      try {
+        const parsed = BookRulesSchema.safeParse(JSON.parse(rawRulesJson));
+        if (parsed.success) structuredBookRules = parsed.data;
+      } catch {
+        // Ignore malformed book_rules.json here so context read remains resilient.
+      }
+    }
+  }
+
   const nextUserBrief = await readChapterUserBrief(bookDir, nextChapterNumber);
   const nextPlan = await readChapterPlanDocument(bookDir, nextChapterNumber);
 
@@ -587,6 +600,7 @@ export async function getBookContext(
     projectRoot,
     bookId,
     book,
+    ...(structuredBookRules ? { bookRules: structuredBookRules } : {}),
     progress: {
       chapterCount: sortedChapters.length,
       latestChapterNumber: sortedChapters.at(-1)?.number ?? 0,
@@ -1347,14 +1361,16 @@ export async function updateHostTruthFile(
   },
 ) {
   const bookId = await resolveLongformBookId(projectRoot, input.bookId);
-  const fileName = assertSafeTruthFileName(input.fileName);
-  if (DERIVED_PROJECTION_FILES.has(fileName)) {
+  const rawName = input.fileName.trim();
+  const normalizedCandidate = (rawName.endsWith(".md") ? rawName : `${rawName}.md`).toLowerCase();
+  if (DERIVED_PROJECTION_FILES.has(normalizedCandidate)) {
     throw new InkosMcpOperationError(
       "DERIVED_PROJECTION_READ_ONLY",
-      `"${fileName}" is a derived projection generated from story/state/*.json. Use inkos_apply_state_delta to update state, hooks, or chapter summaries.`,
-      { fileName, recommendedTool: "inkos_apply_state_delta" },
+      `"${normalizedCandidate}" is a derived projection generated from story/state/*.json. Use inkos_apply_state_delta to update state, hooks, or chapter summaries.`,
+      { fileName: normalizedCandidate, recommendedTool: "inkos_apply_state_delta" },
     );
   }
+  const fileName = assertSafeTruthFileName(input.fileName);
 
   const state = new StateManager(projectRoot);
   const bookDir = state.bookDir(bookId);

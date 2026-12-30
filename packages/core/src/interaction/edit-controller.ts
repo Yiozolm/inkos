@@ -1,10 +1,13 @@
-import { access, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { access, readdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, join, relative } from "node:path";
 import type { ChapterMeta } from "../models/chapter.js";
+import { StateManifestSchema } from "../models/runtime-state.js";
 import {
   archiveChapterVersion,
   type ChapterVersionSource,
 } from "../state/chapter-workspace.js";
+import { commitAtomicFileSet, type AtomicFileWrite } from "../utils/atomic-file-set.js";
+import { DERIVED_PROJECTION_FILE_NAMES } from "../harness/tools/longform-edits.js";
 import { classifyTruthAuthority, normalizeTruthFileName, type TruthAuthority } from "./truth-authority.js";
 
 export type EditRequest =
@@ -216,6 +219,38 @@ async function planEntityFileRenames(
   return planned;
 }
 
+function replaceStringsInJsonValue(
+  value: unknown,
+  matcher: RegExp,
+  replacement: string,
+): { readonly value: unknown; readonly changed: boolean } {
+  if (typeof value === "string") {
+    const next = value.replace(matcher, replacement);
+    return { value: next, changed: next !== value };
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = value.map((item) => {
+      const updated = replaceStringsInJsonValue(item, matcher, replacement);
+      if (updated.changed) changed = true;
+      return updated.value;
+    });
+    return { value: changed ? next : value, changed };
+  }
+  if (value && typeof value === "object") {
+    let changed = false;
+    const entries = Object.entries(value as Record<string, unknown>);
+    const nextObj: Record<string, unknown> = {};
+    for (const [key, entryValue] of entries) {
+      const updated = replaceStringsInJsonValue(entryValue, matcher, replacement);
+      if (updated.changed) changed = true;
+      nextObj[key] = updated.value;
+    }
+    return { value: changed ? nextObj : value, changed };
+  }
+  return { value, changed: false };
+}
+
 async function executeEntityRename(
   deps: EditExecutionDeps,
   request: Extract<EditRequest, { kind: "entity-rename" }>,
@@ -224,28 +259,46 @@ async function executeEntityRename(
   assertEntityRenameTargetIsSafe(request.newValue);
   const files = await collectEditableFiles(root);
   const plannedRenames = await planEntityFileRenames(root, files, request.oldValue, request.newValue);
+  const renameByFrom = new Map(plannedRenames.map((planned) => [planned.from, planned]));
   const matcher = new RegExp(escapeRegExp(request.oldValue), "g");
   const touched = new Set<string>();
+  const writes: AtomicFileWrite[] = [];
+  const deletes: string[] = [];
 
   for (const filePath of files) {
+    const relFrom = relative(root, filePath);
+    const plannedRename = renameByFrom.get(relFrom);
     const content = await readFile(filePath, "utf-8");
-    const nextContent = content.replace(matcher, request.newValue);
-    if (nextContent === content) {
-      continue;
+    let nextContent = content;
+    if (/\.json$/i.test(filePath)) {
+      const parsed: unknown = JSON.parse(content);
+      const updated = replaceStringsInJsonValue(parsed, matcher, request.newValue);
+      if (updated.changed) {
+        nextContent = `${JSON.stringify(updated.value, null, 2)}\n`;
+      }
+    } else {
+      nextContent = content.replace(matcher, request.newValue);
     }
-    await writeFile(filePath, nextContent, "utf-8");
-    touched.add(relative(root, filePath));
-  }
 
-  for (const planned of plannedRenames) {
-    await rename(planned.fromAbs, planned.toAbs);
-    touched.delete(planned.from);
-    touched.add(planned.to);
+    if (plannedRename) {
+      writes.push({ relativePath: plannedRename.to, content: nextContent });
+      deletes.push(plannedRename.from);
+      touched.add(plannedRename.to);
+    } else if (nextContent !== content) {
+      writes.push({ relativePath: relFrom, content: nextContent });
+      touched.add(relFrom);
+    }
   }
 
   if (touched.size === 0) {
     throw new Error(`No occurrences of "${request.oldValue}" were found in "${request.bookId}".`);
   }
+
+  await commitAtomicFileSet({
+    rootDir: root,
+    writes,
+    deletes,
+  });
 
   const touchedFiles = [...touched];
   const renameNote = plannedRenames.length > 0
@@ -276,7 +329,7 @@ async function findChapterPath(root: string, chapterNumber: number): Promise<{ r
   return { chaptersDir, chapterPath: join(chaptersDir, chapterFile), chapterFile };
 }
 
-async function clearChapterRuntimeFiles(root: string, chapterNumber: number): Promise<ReadonlyArray<string>> {
+async function listChapterRuntimeFilesToClear(root: string, chapterNumber: number): Promise<ReadonlyArray<string>> {
   const paddedChapter = String(chapterNumber).padStart(4, "0");
   const runtimeDir = join(root, "story", "runtime");
   const runtimeFiles = (await readdir(runtimeDir).catch((error) => {
@@ -289,14 +342,31 @@ async function clearChapterRuntimeFiles(root: string, chapterNumber: number): Pr
       file.startsWith(`chapter-${paddedChapter}.`)
       && file !== `chapter-${paddedChapter}.user-brief.md`
     ));
-  await Promise.all(runtimeFiles.map(async (file) => {
-    try {
-      await unlink(join(runtimeDir, file));
-    } catch (error) {
-      if (!isMissingDirectoryError(error)) throw error;
-    }
-  }));
   return runtimeFiles.map((file) => relative(root, join(runtimeDir, file)));
+}
+
+async function pendingStateProjectionForManualEdit(
+  root: string,
+  chapterNumber: number,
+): Promise<ChapterMeta["pendingStateProjection"]> {
+  const manifestPath = join(root, "story", "state", "manifest.json");
+  let raw: string;
+  try {
+    raw = await readFile(manifestPath, "utf-8");
+  } catch (error) {
+    if (isMissingDirectoryError(error)) return undefined;
+    throw error;
+  }
+  const parsed = StateManifestSchema.safeParse(JSON.parse(raw));
+  if (!parsed.success || parsed.data.lastAppliedChapter < chapterNumber) {
+    return undefined;
+  }
+  return {
+    status: "degraded",
+    lastAppliedChapter: Math.min(parsed.data.lastAppliedChapter, Math.max(0, chapterNumber - 1)),
+    missingStages: ["state-projection"],
+    code: "STATE_PROJECTION_SOURCE_CHANGED",
+  };
 }
 
 function recordManualEditObservation(
@@ -304,6 +374,7 @@ function recordManualEditObservation(
   chapterNumber: number,
   issue: string,
   wordCount?: number,
+  pendingStateProjection?: ChapterMeta["pendingStateProjection"],
 ): ReadonlyArray<ChapterMeta> {
   const now = new Date().toISOString();
   return index.map((chapter) => chapter.number === chapterNumber
@@ -312,6 +383,7 @@ function recordManualEditObservation(
         updatedAt: now,
         ...(typeof wordCount === "number" ? { wordCount } : {}),
         provenance: "edited" as const,
+        ...(pendingStateProjection ? { pendingStateProjection } : {}),
         observations: [
           ...chapter.observations.filter((existing) => existing.code !== "manual-edit-review"),
           {
@@ -353,16 +425,23 @@ async function executeChapterReplace(
     previousContent,
     request.versionSource ?? "agent",
   );
-  await writeFile(chapterPath, replacementContent, "utf-8");
-  const removedRuntimeFiles = await clearChapterRuntimeFiles(root, request.chapterNumber);
-
+  const removedRuntimeFiles = await listChapterRuntimeFilesToClear(root, request.chapterNumber);
+  const pendingStateProjection = await pendingStateProjectionForManualEdit(root, request.chapterNumber);
   const updatedIndex = recordManualEditObservation(
     await deps.loadChapterIndex(request.bookId),
     request.chapterNumber,
     "Chapter content was replaced by an explicit edit action.",
     roughChapterLength(fullText),
+    pendingStateProjection,
   );
-  await deps.saveChapterIndex(request.bookId, updatedIndex);
+  await commitAtomicFileSet({
+    rootDir: root,
+    writes: [
+      { relativePath: relative(root, chapterPath), content: replacementContent },
+      { relativePath: join("chapters", "index.json"), content: `${JSON.stringify(updatedIndex, null, 2)}\n` },
+    ],
+    deletes: [...removedRuntimeFiles],
+  });
 
   return {
     transactionType: request.kind,
@@ -391,16 +470,23 @@ async function executeChapterLocalEdit(
   const nextContent = replaceChapterTargetText(content, request.targetText, request.replacementText);
   if (nextContent === content) throw new Error("The replacement would not change the chapter.");
   await archiveChapterVersion(root, request.chapterNumber, content, "agent");
-  await writeFile(chapterPath, nextContent, "utf-8");
-
-  const removedRuntimeFiles = await clearChapterRuntimeFiles(root, request.chapterNumber);
+  const removedRuntimeFiles = await listChapterRuntimeFilesToClear(root, request.chapterNumber);
+  const pendingStateProjection = await pendingStateProjectionForManualEdit(root, request.chapterNumber);
   const updatedIndex = recordManualEditObservation(
     await deps.loadChapterIndex(request.bookId),
     request.chapterNumber,
     "Chapter content was changed by an explicit local edit action.",
     roughChapterLength(nextContent),
+    pendingStateProjection,
   );
-  await deps.saveChapterIndex(request.bookId, updatedIndex);
+  await commitAtomicFileSet({
+    rootDir: root,
+    writes: [
+      { relativePath: relative(root, chapterPath), content: nextContent },
+      { relativePath: join("chapters", "index.json"), content: `${JSON.stringify(updatedIndex, null, 2)}\n` },
+    ],
+    deletes: [...removedRuntimeFiles],
+  });
 
   return {
     transactionType: request.kind,
@@ -440,6 +526,12 @@ export async function executeEditTransaction(
     case "truth-file-edit": {
       const root = deps.bookDir(request.bookId);
       const normalizedFileName = normalizeTruthFileName(request.fileName);
+      if (DERIVED_PROJECTION_FILE_NAMES.has(normalizedFileName)) {
+        throw Object.assign(
+          new Error(`"${normalizedFileName}" is a derived projection generated from story/state/*.json and cannot be overwritten directly.`),
+          { code: "DERIVED_PROJECTION_READ_ONLY" },
+        );
+      }
       const filePath = join(root, "story", normalizedFileName);
       await writeFile(filePath, request.instruction, "utf-8");
       return {

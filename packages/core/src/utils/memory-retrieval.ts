@@ -56,12 +56,16 @@ export interface VolumeSummarySelection {
   readonly anchor: string;
 }
 
+const DEFAULT_MAX_MEMORY_CANDIDATES = 200;
+
 export async function retrieveMemorySelection(params: {
   readonly bookDir: string;
   readonly chapterNumber: number;
   readonly goal: string;
   readonly semanticSelector?: MemorySemanticSelector;
   readonly checkpointChapter?: number;
+  readonly maxCandidates?: number;
+  readonly includeAllCandidates?: boolean;
 }): Promise<MemorySelection> {
   const storyDir = join(params.bookDir, "story");
   const memoryDir = params.checkpointChapter === undefined ? storyDir : join(storyDir, "snapshots", String(params.checkpointChapter));
@@ -94,17 +98,21 @@ export async function retrieveMemorySelection(params: {
       volumeSummaries: parsedVolumeSummaries,
     });
     searchIndex.replaceScope(STORY_MEMORY_SCOPE, documents);
+    const candidateLimit = Math.max(1, params.maxCandidates ?? DEFAULT_MAX_MEMORY_CANDIDATES);
     const hits = searchIndex.search(retrievalQuery, {
       scope: STORY_MEMORY_SCOPE,
-      limit: 200,
+      limit: candidateLimit,
     });
     const hitIds = new Set(hits.map((hit) => hit.id));
+    const fallbackCandidates = selectFallbackCandidates({
+      documents,
+      hitIds,
+      maxFallback: Math.max(0, candidateLimit - hits.length),
+      includeAll: params.includeAllCandidates === true,
+    });
     const allCandidates: SearchHit[] = [
       ...hits,
-      ...documents.filter((document) => !hitIds.has(document.id)).map((document) => ({
-        ...document,
-        score: -1_000_000,
-      })),
+      ...fallbackCandidates,
     ];
     const semanticSelection = await selectSemanticCandidateIds({
       selector: params.semanticSelector,
@@ -208,7 +216,11 @@ function buildMemorySearchDocuments(input: {
       source: `story/pending_hooks.md#${hook.hookId}`,
       title: [hook.hookId, hook.type].filter(Boolean).join(" "),
       body: [hook.status, hook.expectedPayoff, hook.notes].filter(Boolean).join("\n"),
-      metadata: { hookId: hook.hookId },
+      metadata: {
+        hookId: hook.hookId,
+        lastAdvancedChapter: hook.lastAdvancedChapter,
+        startChapter: hook.startChapter,
+      },
     })),
     ...input.volumeSummaries.map((summary, index) => ({
       id: volumeSummaryDocumentId(index),
@@ -220,6 +232,73 @@ function buildMemorySearchDocuments(input: {
       metadata: { index },
     })),
   ];
+}
+
+function numericMetadata(doc: SearchDocument, key: string): number {
+  const value = doc.metadata?.[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : -1;
+}
+
+function selectFallbackCandidates(input: {
+  readonly documents: ReadonlyArray<SearchDocument>;
+  readonly hitIds: ReadonlySet<string>;
+  readonly maxFallback: number;
+  readonly includeAll: boolean;
+}): SearchHit[] {
+  const unhit = input.documents.filter((document) => !input.hitIds.has(document.id));
+  if (input.includeAll) {
+    return unhit.map((document) => ({ ...document, score: -1_000_000 }));
+  }
+  if (input.maxFallback <= 0 || unhit.length === 0) return [];
+  if (unhit.length <= input.maxFallback) {
+    return unhit.map((document) => ({ ...document, score: -1_000_000 }));
+  }
+
+  const volumeSummaries = unhit.filter((doc) => doc.kind === "volume-summary");
+  const chapterSummaries = unhit
+    .filter((doc) => doc.kind === "chapter-summary")
+    .sort((left, right) => numericMetadata(right, "chapter") - numericMetadata(left, "chapter"));
+  const hooks = unhit
+    .filter((doc) => doc.kind === "hook")
+    .sort((left, right) => (
+      numericMetadata(right, "lastAdvancedChapter") - numericMetadata(left, "lastAdvancedChapter")
+      || numericMetadata(right, "startChapter") - numericMetadata(left, "startChapter")
+    ));
+  const others = unhit.filter(
+    (doc) => doc.kind !== "volume-summary" && doc.kind !== "chapter-summary" && doc.kind !== "hook",
+  );
+
+  const selected: SearchDocument[] = [];
+  const take = (pool: ReadonlyArray<SearchDocument>, count: number): number => {
+    const slice = pool.slice(0, Math.max(0, count));
+    selected.push(...slice);
+    return slice.length;
+  };
+
+  take(volumeSummaries, input.maxFallback);
+  const remainingAfterVolumes = input.maxFallback - selected.length;
+  if (remainingAfterVolumes > 0) {
+    const summaryQuota = Math.ceil(remainingAfterVolumes / 2);
+    const hookQuota = remainingAfterVolumes - summaryQuota;
+    const summaryUsed = take(chapterSummaries, summaryQuota);
+    const hookUsed = take(hooks, hookQuota);
+    let spare = remainingAfterVolumes - summaryUsed - hookUsed;
+    if (spare > 0 && summaryUsed < chapterSummaries.length) {
+      const extra = chapterSummaries.slice(summaryUsed, summaryUsed + spare);
+      selected.push(...extra);
+      spare -= extra.length;
+    }
+    if (spare > 0 && hookUsed < hooks.length) {
+      const extra = hooks.slice(hookUsed, hookUsed + spare);
+      selected.push(...extra);
+      spare -= extra.length;
+    }
+    if (spare > 0 && others.length > 0) {
+      take(others, spare);
+    }
+  }
+
+  return selected.map((document) => ({ ...document, score: -1_000_000 }));
 }
 
 function summaryDocumentId(chapter: number): string {

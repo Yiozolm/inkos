@@ -5,9 +5,10 @@ import {
   createResyncChapterStateTool,
   createWriteChaptersTool,
   executeExplicitCapabilityTool,
+  syncWorkSourceArtifacts,
   type Observation,
 } from "@actalk/inkos-core";
-import { readdir, stat, unlink } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { loadConfig, buildPipelineConfig, findProjectRoot, resolveContext, resolveBookId, log, logError, resolveCliProfileSkills } from "../utils.js";
@@ -59,6 +60,7 @@ writeCommand
 
       const count = parseInt(opts.count, 10);
       const wordCount = opts.words ? parseInt(opts.words, 10) : undefined;
+      const startChapterNumber = await state.getNextChapterNumber(bookId);
 
       if (!opts.json) log(formatWriteNextProgress(language, 1, count, bookId));
       const action = await executeExplicitCapabilityTool({
@@ -69,6 +71,7 @@ writeCommand
         parameters: {
           instruction: context || "Write the requested consecutive chapters for the active Work.",
           bookId,
+          startChapterNumber,
           chapterCount: count,
           ...(wordCount ? { chapterWordCount: wordCount } : {}),
         },
@@ -174,43 +177,26 @@ writeCommand
       notifyLanguage = resolveCliLanguage(book.language);
       notifyBookName = book.title ?? bookId;
       const bookDir = state.bookDir(bookId);
-      const chaptersDir = join(bookDir, "chapters");
       const restoreFrom = chapter - 1;
       const restoreSnapshotDir = join(bookDir, "story", "snapshots", String(restoreFrom));
       await stat(restoreSnapshotDir).catch(() => {
         throw new Error(`Cannot rewrite chapter ${chapter}: missing snapshot for chapter ${restoreFrom}`);
       });
 
-      // Remove existing chapter file
-      const files = await readdir(chaptersDir);
-      const paddedNum = String(chapter).padStart(4, "0");
-      const existing = files.filter((f) => f.startsWith(paddedNum) && f.endsWith(".md"));
-      for (const f of existing) {
-        await unlink(join(chaptersDir, f));
-        if (!opts.json) log(`Removed: ${f}`);
+      const releaseLock = await state.acquireBookLock(bookId);
+      let discarded: ReadonlyArray<number> = [];
+      try {
+        discarded = await state.rollbackToChapter(bookId, restoreFrom);
+      } finally {
+        await releaseLock();
       }
-
-      // Remove from index (and all chapters after it)
-      const index = await state.loadChapterIndex(bookId);
-      const trimmed = index.filter((ch) => ch.number < chapter);
-      await state.saveChapterIndex(bookId, trimmed);
-
-      // Also remove later chapter files since state will be rolled back
-      const laterFiles = files.filter((f) => {
-        const num = parseInt(f.slice(0, 4), 10);
-        return num > chapter && f.endsWith(".md");
-      });
-      for (const f of laterFiles) {
-        await unlink(join(chaptersDir, f));
-        if (!opts.json) log(`Removed later chapter: ${f}`);
+      await syncWorkSourceArtifacts({ projectRoot: root, workId: bookId, accept: true }).catch(() => undefined);
+      if (!opts.json) {
+        if (discarded.length > 0) {
+          log(`Rolled back chapters: ${discarded.join(", ")}`);
+        }
+        log(`State restored from chapter ${restoreFrom} snapshot.`);
       }
-
-      // Restore state to previous chapter's end-state (chapter 1 uses snapshot-0 from initBook)
-      const restored = await state.restoreState(bookId, restoreFrom);
-      if (!restored) {
-        throw new Error(`Cannot rewrite chapter ${chapter}: failed to restore snapshot for chapter ${restoreFrom}`);
-      }
-      if (!opts.json) log(`State restored from chapter ${restoreFrom} snapshot.`);
 
       const nextChapter = await state.getNextChapterNumber(bookId);
       if (nextChapter !== chapter) {
@@ -235,6 +221,7 @@ writeCommand
         parameters: {
           instruction: opts.brief?.trim() || `Rewrite chapter ${chapter}.`,
           bookId,
+          startChapterNumber: chapter,
           chapterCount: 1,
           ...(wordCount ? { chapterWordCount: wordCount } : {}),
         },
