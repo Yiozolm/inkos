@@ -43,6 +43,22 @@ node packages/cli/dist/index.js mcp print-config --project "D:/path/to/your-nove
 
 安装完成后，重新打开 Antigravity 会话即可使用。
 
+## 安装到 Claude Code
+
+同一个 MCP Server 也可以接入 Claude Code，构建后执行：
+
+```bash
+node packages/cli/dist/index.js mcp install-claude-code
+```
+
+该命令会：
+1. 在 `~/.claude.json` 中注册用户级 `inkos` 服务器（保留其他配置，同名条目会被替换）；
+2. 安装通用版 Skill 到 `~/.claude/skills/inkos-writing/SKILL.md`（会覆盖同名文件，加 `--no-skill` 可跳过）。
+
+如果设置了 `CLAUDE_CONFIG_DIR`，以上两处都会改写到该目录。`--project`、`--name`、`--no-pipeline`、`--use-bin` 的用法与 `install-antigravity` 相同；只想在单个项目中启用时，加 `--config "<项目目录>/.mcp.json"`。
+
+安装完成后新开一个 Claude Code 会话，用 `/mcp` 确认 `inkos` 已连接。
+
 ## 暴露的 MCP 工具一览
 
 ### 只读查询（零外部 LLM）

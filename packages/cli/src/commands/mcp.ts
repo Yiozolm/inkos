@@ -14,6 +14,7 @@ import {
   installAntigravityIntegration,
   type AntigravityToolLoading,
 } from "../mcp/antigravity.js";
+import { DEFAULT_CLAUDE_MCP_SERVER_NAME, installClaudeIntegration } from "../mcp/claude.js";
 
 function parseToolLoadingOption(value: string | undefined): AntigravityToolLoading {
   if (!value || value === "eager") return "eager";
@@ -50,7 +51,7 @@ function createCliPipelineResolver(): McpPipelineResolver {
 }
 
 export const mcpCommand = new Command("mcp")
-  .description("Run InkOS as an MCP (Model Context Protocol) stdio server for Antigravity and other MCP clients")
+  .description("Run InkOS as an MCP (Model Context Protocol) stdio server for Antigravity, Claude Code and other MCP clients")
   .option("--project <dir>", "Default InkOS project root directory (defaults to INKOS_PROJECT_ROOT or current directory)")
   .option("--no-pipeline", "Disable optional InkOS LLM pipeline tools (expose only zero-LLM deterministic tools)")
   .action(async (opts: { project?: string; pipeline?: boolean }) => {
@@ -144,6 +145,46 @@ mcpCommand
       log("Restart Antigravity (or start a new session) to load the InkOS MCP tools.");
     } catch (error) {
       logError(`Failed to install Antigravity integration: ${error instanceof Error ? error.message : String(error)}`);
+      process.exit(1);
+    }
+  });
+
+mcpCommand
+  .command("install-claude-code")
+  .description("Register the InkOS MCP server in Claude Code (~/.claude.json, user scope) and install the companion skill")
+  .option("--project <dir>", "Optional default InkOS novel project directory")
+  .option("--name <serverName>", "MCP server name in mcpServers", DEFAULT_CLAUDE_MCP_SERVER_NAME)
+  .option("--config <path>", "Custom config path (defaults to ~/.claude.json; use <repo>/.mcp.json for project scope)")
+  .option("--skill-dir <dir>", "Custom skill directory (defaults to ~/.claude/skills/inkos-writing)")
+  .option("--no-pipeline", "Expose only zero-LLM deterministic tools")
+  .option("--no-skill", "Skip installing the companion inkos-writing skill")
+  .option("--use-bin", 'Use "inkos" from PATH instead of pinning the current node binary and dist entrypoint')
+  .action(async (opts: {
+    project?: string;
+    name?: string;
+    config?: string;
+    skillDir?: string;
+    pipeline?: boolean;
+    skill?: boolean;
+    useBin?: boolean;
+  }) => {
+    try {
+      const installed = await installClaudeIntegration({
+        projectRoot: opts.project,
+        serverName: opts.name,
+        configPath: opts.config,
+        skillDir: opts.skillDir,
+        noPipeline: opts.pipeline === false,
+        installSkill: opts.skill !== false,
+        useBin: opts.useBin,
+      });
+      log(`Registered MCP server "${installed.serverName}" in ${installed.configPath}`);
+      if (installed.skillPath) {
+        log(`Installed companion Claude Code skill at ${installed.skillPath}`);
+      }
+      log("Start a new Claude Code session to load the InkOS MCP tools.");
+    } catch (error) {
+      logError(`Failed to install Claude Code integration: ${error instanceof Error ? error.message : String(error)}`);
       process.exit(1);
     }
   });

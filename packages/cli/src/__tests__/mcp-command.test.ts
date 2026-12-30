@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
@@ -11,6 +11,13 @@ import {
   installAntigravityIntegration,
   mergeAntigravityMcpConfig,
 } from "../mcp/antigravity.js";
+import {
+  buildClaudeMcpServerEntry,
+  defaultClaudeConfigPath,
+  defaultClaudeSkillDir,
+  installClaudeIntegration,
+  mergeClaudeMcpConfig,
+} from "../mcp/claude.js";
 
 const tempDirs: string[] = [];
 
@@ -154,5 +161,97 @@ describe("Antigravity MCP installer and CLI stdio server", () => {
     expect(callResult.isError).toBeFalsy();
     const parsedWorks = JSON.parse(callResult.content[0]!.text) as { works: Array<{ id: string }> };
     expect(parsedWorks.works.map((w) => w.id)).toEqual(["demo-book"]);
+  });
+});
+
+describe("Claude Code MCP installer", () => {
+  it("merges .claude.json without losing Claude Code state and installs the host-neutral skill", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "inkos-claude-install-"));
+    tempDirs.push(dir);
+
+    const configPath = join(dir, ".claude.json");
+    const skillDir = join(dir, "skills", "inkos-writing");
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        numStartups: 7,
+        projects: { "D:/novel": { allowedTools: [] } },
+        mcpServers: {
+          other: { type: "http", url: "https://example.com/mcp" },
+          inkos: { type: "stdio", command: "stale", args: [], tools: { inkos_list_works: { eager: true } } },
+        },
+      }),
+      "utf-8",
+    );
+
+    const installed = await installClaudeIntegration({
+      projectRoot: dir,
+      configPath,
+      skillDir,
+      noPipeline: true,
+      cliEntryPath: "/abs/inkos/dist/index.js",
+      nodePath: "/usr/bin/node",
+    });
+
+    expect(installed.entry).toEqual({
+      type: "stdio",
+      command: "/usr/bin/node",
+      args: ["/abs/inkos/dist/index.js", "mcp", "--project", resolve(dir), "--no-pipeline"],
+    });
+    expect(JSON.parse(await readFile(configPath, "utf-8"))).toEqual({
+      numStartups: 7,
+      projects: { "D:/novel": { allowedTools: [] } },
+      mcpServers: {
+        other: { type: "http", url: "https://example.com/mcp" },
+        inkos: installed.entry,
+      },
+    });
+    expect((await readdir(dir)).sort()).toEqual([".claude.json", "skills"]);
+
+    const skillText = await readFile(installed.skillPath!, "utf-8");
+    expect(skillText).toMatch(/^---\nname: inkos-writing\n/u);
+    expect(skillText).toContain("inkos_commit_chapter");
+    expect(skillText).not.toMatch(/antigravity|call_mcp_tool/iu);
+  });
+
+  it("creates a missing config and honours --no-skill", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "inkos-claude-fresh-"));
+    tempDirs.push(dir);
+
+    const configPath = join(dir, "nested", ".mcp.json");
+    const installed = await installClaudeIntegration({ configPath, installSkill: false });
+
+    expect(installed.skillPath).toBeUndefined();
+    expect(JSON.parse(await readFile(configPath, "utf-8"))).toEqual({ mcpServers: { inkos: installed.entry } });
+  });
+
+  it("leaves a malformed config untouched", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "inkos-claude-broken-"));
+    tempDirs.push(dir);
+
+    const configPath = join(dir, ".claude.json");
+    await writeFile(configPath, "{broken", "utf-8");
+
+    await expect(installClaudeIntegration({ configPath, installSkill: false })).rejects.toThrow(/not valid JSON/i);
+    expect(await readFile(configPath, "utf-8")).toBe("{broken");
+    expect(() => mergeClaudeMcpConfig('{"mcpServers":[]}', "inkos", buildClaudeMcpServerEntry())).toThrow(/must be an object/i);
+  });
+
+  it("wraps the PATH shim with cmd only on Windows and follows CLAUDE_CONFIG_DIR", () => {
+    expect(buildClaudeMcpServerEntry({ useBin: true, platform: "win32" })).toEqual({
+      type: "stdio",
+      command: "cmd",
+      args: ["/c", "inkos", "mcp"],
+    });
+    expect(buildClaudeMcpServerEntry({ useBin: true, platform: "linux" })).toEqual({
+      type: "stdio",
+      command: "inkos",
+      args: ["mcp"],
+    });
+
+    expect(defaultClaudeConfigPath("/home/me", "")).toBe(join("/home/me", ".claude.json"));
+    expect(defaultClaudeConfigPath("/home/me", "/cfg")).toBe(join("/cfg", ".claude.json"));
+    expect(defaultClaudeSkillDir("/home/me", "")).toBe(join("/home/me", ".claude", "skills", "inkos-writing"));
+    expect(defaultClaudeSkillDir("/home/me", "/cfg")).toBe(join("/cfg", "skills", "inkos-writing"));
   });
 });
