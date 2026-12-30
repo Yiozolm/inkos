@@ -74,8 +74,9 @@ Use the \`inkos\` MCP server to keep every chapter, state ledger, snapshot, and 
    - \`book\` config (\`chapterWordCount\`, \`targetChapters\`, \`minChapterLength\`, \`maxChapterLength\`)
    - \`progress\` (\`nextChapterNumber\`, \`lastAppliedChapter\`, \`pendingProjectionChapter\`, \`degradedChapters\`)
    - \`controlDocuments\` (\`author_intent.md\`, \`current_focus.md\`)
-   - \`runtimeState\` (active facts, open/progressing hooks, chapter summaries)
-   - Core canon (\`book_rules.md\`, \`story_frame.md\`, \`volume_map.md\`, \`style_guide.md\`) and the latest chapter.
+   - \`runtimeState\` (active facts with windowing metadata, open/progressing hooks, recent summaries, optional \`hookVerbatimEvidence\` via \`evidenceHookIds\` / \`includeHookEvidence\`)
+   - \`stateHealth\` (overdue/inactive \`staleHooks\` and \`possibleSubjectDuplicates\`) and optional \`epistemicGuard\` (pass \`view: "writer"\` and \`pov\` to withhold future hook payoffs and inspect POV-unaware boundaries)
+   - Core canon (\`book_rules.md\`, structured \`bookRules\`, \`story_frame.md\`, \`volume_map.md\`, \`style_guide.md\`) and the latest chapter.
 3. Read additional role cards or reference drafts as needed with \`inkos_read_story_file\`.
 
 ## 2. Check and Repair State Projection Gaps First
@@ -87,7 +88,7 @@ If \`progress.pendingProjectionChapter\` is not \`null\`:
 3. Build the grounded \`RuntimeStateDelta\` for chapter \`N\` and call \`inkos_apply_state_delta\` (prefer \`deltas: [{ chapter: N, ... }]\`):
    - \`factOps.upsert\`: only facts explicitly established in chapter \`N\`. Use \`mode: "append"\` for parallel multi-valued facts (skills, items, memories, secrets, relationships) so prior active values with the same \`subject\` + \`predicate\` are not overwritten; keep default \`mode: "replace"\` for single-valued state (location, rank, status). Keep \`subject\` names canonical (check \`stateHealth.possibleSubjectDuplicates\`).
    - \`factOps.expire\`: must use the **exact** \`subject\` and \`predicate\` (plus \`object\` when multiple active facts share that key). If rejected with \`STATE_FACT_SELECTOR_UNMATCHED\` or \`STATE_FACT_SELECTOR_AMBIGUOUS\`, copy the exact key from the returned \`candidates\`.
-   - \`hookOps.upsert\`: reuse existing \`hookId\`s (partial updates like \`{ hookId, status, notes }\` preserve original \`expectedPayoff\` and append progress notes by default; pass \`replaceExpectedPayoff: true\` / \`replaceNotes: true\` only to intentionally overwrite); resolve overdue hooks flagged in \`stateHealth.staleHooks\`; submit brand-new promises via \`newHookCandidates\`.
+   - \`hookOps.upsert\`: reuse existing \`hookId\`s (partial updates like \`{ hookId, status, notes }\` preserve original \`expectedPayoff\` and append progress notes by default; pass \`knownBy\` / \`revealAfterChapter\` to track who knows a secret and gate premature payoffs; pass \`replaceExpectedPayoff: true\` / \`replaceNotes: true\` / \`replaceKnownBy: true\` only to intentionally overwrite); resolve overdue hooks flagged in \`stateHealth.staleHooks\`; submit brand-new promises via \`newHookCandidates\`.
    - \`chapterSummary\`: concise single-row summary for \`chapter_summaries.md\`.
 
 ## 3. Authoring & Editing (Preferred Zero-LLM Mode)

@@ -51,6 +51,20 @@ export {
   type RuntimeStateHealthReport,
 } from "./state/state-health.js";
 export {
+  evaluateHookEpistemicView,
+  projectHooksForEpistemicView,
+  type ContextViewMode,
+  type ProjectedHookView,
+  type EpistemicBoundaryItem,
+  type EpistemicGuardSummary,
+} from "./state/epistemic-guard.js";
+export {
+  extractAdjacentProseEvidence,
+  collectHookVerbatimEvidence,
+  type VerbatimPassageEvidence,
+  type HookVerbatimEvidence,
+} from "./utils/verbatim-evidence.js";
+export {
   type PlayActionKind,
   type PlayActionIntentInput,
   type PlayActionIntent,

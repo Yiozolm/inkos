@@ -131,13 +131,38 @@ function applyHookOps(hooksState: HooksState, delta: RuntimeStateDelta): HooksSt
 const MAX_HOOK_NOTE_LINES = 6;
 
 function toStoredHookRecord(hook: HookUpsertInput): HookRecord {
-  const { replaceExpectedPayoff: _rp, replaceNotes: _rn, ...stored } = hook;
+  const { replaceExpectedPayoff: _rp, replaceNotes: _rn, replaceKnownBy: _rk, ...stored } = hook;
+  const knownBy = stored.knownBy ? normalizeUniqueNames(stored.knownBy) : undefined;
   return {
     ...stored,
     type: stored.type.trim(),
     expectedPayoff: stored.expectedPayoff.trim(),
     notes: stored.notes.trim(),
+    ...(knownBy !== undefined ? { knownBy } : {}),
   };
+}
+
+function normalizeUniqueNames(names: ReadonlyArray<string>): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of names) {
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+function mergeHookKnownBy(
+  existing: ReadonlyArray<string> | undefined,
+  incoming: ReadonlyArray<string> | undefined,
+  forceReplace?: boolean,
+): string[] | undefined {
+  if (incoming === undefined) return existing ? [...existing] : undefined;
+  const next = normalizeUniqueNames(incoming);
+  if (forceReplace || existing === undefined) return next;
+  return normalizeUniqueNames([...existing, ...next]);
 }
 
 function normalizePayoffForComparison(text: string): string {
@@ -194,6 +219,8 @@ function mergeHookRecord(existing: HookRecord, incoming: HookUpsertInput): HookR
   const advanced = Math.max(existing.lastAdvancedChapter, incoming.lastAdvancedChapter);
   const dependsOn = incoming.dependsOn ?? existing.dependsOn;
   const paysOffInArc = incoming.paysOffInArc?.trim() || existing.paysOffInArc;
+  const knownBy = mergeHookKnownBy(existing.knownBy, incoming.knownBy, incoming.replaceKnownBy);
+  const revealAfterChapter = incoming.revealAfterChapter ?? existing.revealAfterChapter;
 
   return {
     hookId: existing.hookId,
@@ -205,6 +232,8 @@ function mergeHookRecord(existing: HookRecord, incoming: HookUpsertInput): HookR
     notes: mergeHookNotes(existing.notes, incoming.notes, incoming.replaceNotes),
     ...(dependsOn !== undefined ? { dependsOn } : {}),
     ...(paysOffInArc !== undefined ? { paysOffInArc } : {}),
+    ...(knownBy !== undefined ? { knownBy } : {}),
+    ...(revealAfterChapter !== undefined ? { revealAfterChapter } : {}),
   };
 }
 

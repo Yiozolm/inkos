@@ -33,6 +33,8 @@ import type {
 import { Type } from "@sinclair/typebox";
 import { loadRuntimeStateSnapshot, loadRuntimeStateSnapshotAtChapter } from "../state/runtime-state-store.js";
 import { recordExecutionEvidence } from "../harness/execution-evidence.js";
+import { extractAdjacentProseEvidence } from "../utils/verbatim-evidence.js";
+import { evaluateHookEpistemicView } from "../state/epistemic-guard.js";
 
 export interface ComposeChapterInput {
   readonly book: BookConfig;
@@ -754,6 +756,7 @@ async function collectSelectedContext(
       includeAllCandidates,
     });
     const referencedHookEntries = await buildReferencedHookEntries(
+      dirname(storyDir),
       plan,
       memorySelection.lookupHooks,
       memorySelection.lookupSummaries,
@@ -768,14 +771,32 @@ async function collectSelectedContext(
         .join(" | "),
       protection: "compressible" as const,
     }));
-    const hookEntries = memorySelection.hooks.map((hook) => ({
-      source: `story/pending_hooks.md#${hook.hookId}`,
-      reason: "Carry forward unresolved hooks that match the chapter focus.",
-      excerpt: [hook.type, hook.status, hook.expectedPayoff, hook.notes]
-        .filter(Boolean)
-        .join(" | "),
-      protection: "compressible" as const,
-    }));
+    const referencedHookIdSet = new Set(plan.memo.threadRefs);
+    const hookEntries = memorySelection.hooks.map((hook) => {
+      const { projected } = evaluateHookEpistemicView(hook, {
+        currentChapter: plan.intent.chapter,
+        view: "writer",
+        referencedHookIds: referencedHookIdSet,
+      });
+      return {
+        source: `story/pending_hooks.md#${hook.hookId}`,
+        reason: "Carry forward unresolved hooks that match the chapter focus.",
+        excerpt: [
+          hook.type,
+          hook.status,
+          projected.expectedPayoff ?? (language === "en" ? "[future payoff withheld in writer view]" : "[远期底牌已隐藏，仅按前文表面事实推进]"),
+          hook.knownBy ? (language === "en" ? `knownBy=${hook.knownBy.join(",") || "nobody"}` : `知情者=${hook.knownBy.join("、") || "无人"}`) : undefined,
+          hook.notes,
+        ]
+          .filter(Boolean)
+          .join(" | "),
+        protection: "compressible" as const,
+      };
+    });
+    const epistemicBoundaryEntries = buildEpistemicBoundaryEntries(
+      memorySelection.lookupHooks,
+      language,
+    );
     const volumeSummaryEntries = memorySelection.volumeSummaries.map((summary) => ({
       source: `story/volume_summaries.md#${summary.anchor}`,
       reason: "Carry forward long-span arc memory compressed from earlier volumes.",
@@ -792,6 +813,7 @@ async function collectSelectedContext(
         ...canonEntries.filter((entry): entry is NonNullable<typeof entry> => entry !== null),
         ...roleEntries,
         ...referencedHookEntries,
+        ...epistemicBoundaryEntries,
         ...summaryEntries,
         ...volumeSummaryEntries,
         ...hookEntries,
@@ -903,7 +925,32 @@ function deriveRetrievalHints(plan: PlanChapterOutput): string[] {
   ].filter((value): value is string => Boolean(value));
 }
 
+function buildEpistemicBoundaryEntries(
+  lookupHooks: MemorySelection["lookupHooks"],
+  language: "zh" | "en",
+): ContextPackage["selectedContext"] {
+  const guarded = lookupHooks.filter((hook) => hook.knownBy !== undefined);
+  if (guarded.length === 0) return [];
+  const lines = guarded.map((hook) => {
+    const knownList = hook.knownBy!.length > 0
+      ? hook.knownBy!.join(language === "en" ? ", " : "、")
+      : (language === "en" ? "nobody" : "无人");
+    return language === "en"
+      ? `${hook.hookId} (${hook.type}): known only to [${knownList}]; unaware characters must not act on hidden truth. Surface: ${hook.notes}`
+      : `${hook.hookId}（${hook.type}）：仅【${knownList}】知情，其余角色与视角严禁未卜先知。前文表象：${hook.notes}`;
+  });
+  return [{
+    source: "runtime/epistemic_boundaries",
+    reason: language === "en"
+      ? "Protect character knowledge boundaries against premature spoilers or POV leaks."
+      : "保护角色知情边界，防止提前剧透与视角串知。",
+    excerpt: lines.join("\n"),
+    protection: "protected" as const,
+  }];
+}
+
 async function buildReferencedHookEntries(
+  bookDir: string,
   plan: PlanChapterOutput,
   lookupHooks: ReadonlyArray<{
       readonly hookId: string;
@@ -922,10 +969,10 @@ async function buildReferencedHookEntries(
       return [];
     }
 
-    return targetHookIds.flatMap((hookId) => {
+    const entries = await Promise.all(targetHookIds.map(async (hookId) => {
       const hook = lookupHooks.find((entry) => entry.hookId === hookId);
       if (!hook) {
-        return [];
+        return null;
       }
 
       const seedSummary = findHookSummary(summaries, hook.hookId, hook.startChapter, "seed");
@@ -938,28 +985,47 @@ async function buildReferencedHookEntries(
       const latestBeat = latestSummary && latestSummary !== seedSummary
         ? renderHookTraceBeat(latestSummary)
         : undefined;
+      const seedVerbatim = hook.startChapter >= 1
+        ? await extractAdjacentProseEvidence({
+            bookDir,
+            chapterNumber: hook.startChapter,
+            queryTexts: [hook.type, hook.notes, hook.expectedPayoff],
+          })
+        : null;
+      const latestVerbatim = hook.lastAdvancedChapter >= 1 && hook.lastAdvancedChapter !== hook.startChapter
+        ? await extractAdjacentProseEvidence({
+            bookDir,
+            chapterNumber: hook.lastAdvancedChapter,
+            queryTexts: [hook.notes, hook.type],
+          })
+        : null;
 
-      return [{
+      return {
         source: `runtime/referenced_hook#${hook.hookId}`,
         reason: language === "en"
-          ? "Traceable history for a hook referenced by the chapter memo."
-          : "章节备忘引用伏笔的可追溯历史。",
+          ? "Traceable history and verbatim prose evidence for a hook referenced by the chapter memo."
+          : "章节备忘引用伏笔的可追溯历史与定稿原文证据。",
         excerpt: language === "en"
           ? [
               `${hook.hookId} (${hook.type}, ${role}, status=${hook.status})`,
               `reader promise: ${promise}`,
               `original seed (ch${hook.startChapter}): ${seedBeat}`,
+              seedVerbatim ? `verbatim seed excerpt (ch${seedVerbatim.chapterNumber} P${seedVerbatim.paragraphStart}-${seedVerbatim.paragraphEnd}): ${seedVerbatim.excerpt}` : undefined,
               latestBeat ? `latest turn (ch${hook.lastAdvancedChapter}): ${latestBeat}` : undefined,
+              latestVerbatim ? `verbatim latest excerpt (ch${latestVerbatim.chapterNumber} P${latestVerbatim.paragraphStart}-${latestVerbatim.paragraphEnd}): ${latestVerbatim.excerpt}` : undefined,
             ].filter(Boolean).join(" | ")
           : [
               `${hook.hookId}（${hook.type}，${role}，状态=${hook.status}）`,
               `读者承诺：${promise}`,
               `种于第${hook.startChapter}章：${seedBeat}`,
+              seedVerbatim ? `起源章原文证据（第${seedVerbatim.chapterNumber}章 P${seedVerbatim.paragraphStart}-${seedVerbatim.paragraphEnd}）：${seedVerbatim.excerpt}` : undefined,
               latestBeat ? `推进于第${hook.lastAdvancedChapter}章：${latestBeat}` : undefined,
+              latestVerbatim ? `最近推进原文证据（第${latestVerbatim.chapterNumber}章 P${latestVerbatim.paragraphStart}-${latestVerbatim.paragraphEnd}）：${latestVerbatim.excerpt}` : undefined,
             ].filter(Boolean).join(" | "),
         protection: "protected" as const,
-      }];
-    });
+      };
+    }));
+    return entries.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
 }
 
 async function maybeContextSource(

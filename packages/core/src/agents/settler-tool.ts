@@ -19,11 +19,21 @@ const HookRecordToolSchema = Type.Object({
   notes: Type.String(),
   dependsOn: Type.Optional(Type.Array(Type.String())),
   paysOffInArc: Type.Optional(Type.String()),
+  knownBy: Type.Optional(Type.Array(Type.String(), {
+    description: "Optional character names/POVs who know the underlying truth of this hook. New names are merged with existing knownBy by default.",
+  })),
+  revealAfterChapter: Type.Optional(Type.Integer({
+    minimum: 1,
+    description: "Optional chapter gate: before this chapter, expectedPayoff is treated as director-only in writer views unless explicitly scheduled.",
+  })),
   replaceExpectedPayoff: Type.Optional(Type.Boolean({
     description: "Set true only when intentionally replacing the original expectedPayoff contract; otherwise existing expectedPayoff is preserved against accidental shrinking.",
   })),
   replaceNotes: Type.Optional(Type.Boolean({
     description: "Set true only to overwrite existing notes completely; by default new progress notes are appended cleanly.",
+  })),
+  replaceKnownBy: Type.Optional(Type.Boolean({
+    description: "Set true only to overwrite knownBy instead of appending newly aware characters.",
   })),
 });
 
@@ -53,7 +63,11 @@ const StateFactSelectorToolSchema = Type.Object({
 });
 
 const CandidateSchema = Type.Object({
-  type: Type.String({minLength:1}), expectedPayoff: Type.String({minLength:1}), notes: Type.String(),
+  type: Type.String({minLength:1}),
+  expectedPayoff: Type.String({minLength:1}),
+  notes: Type.String(),
+  knownBy: Type.Optional(Type.Array(Type.String())),
+  revealAfterChapter: Type.Optional(Type.Integer({ minimum: 1 })),
 });
 
 export const SettlementSelectionSchema = Type.Object({

@@ -15,6 +15,8 @@ import {
   type StateFactSelector,
 } from "../models/runtime-state.js";
 import { analyzeRuntimeStateHealth } from "../state/state-health.js";
+import { projectHooksForEpistemicView, type ContextViewMode } from "../state/epistemic-guard.js";
+import { collectHookVerbatimEvidence } from "../utils/verbatim-evidence.js";
 import { StateManager } from "../state/manager.js";
 import {
   buildRuntimeStateArtifacts,
@@ -364,8 +366,11 @@ export function normalizeHostStateDelta(
       notes: rawHook.notes ?? "",
       ...(rawHook.dependsOn !== undefined ? { dependsOn: rawHook.dependsOn } : {}),
       ...(rawHook.paysOffInArc !== undefined ? { paysOffInArc: rawHook.paysOffInArc } : {}),
+      ...(rawHook.knownBy !== undefined ? { knownBy: rawHook.knownBy } : {}),
+      ...(rawHook.revealAfterChapter !== undefined ? { revealAfterChapter: rawHook.revealAfterChapter } : {}),
       ...(rawHook.replaceExpectedPayoff !== undefined ? { replaceExpectedPayoff: rawHook.replaceExpectedPayoff } : {}),
       ...(rawHook.replaceNotes !== undefined ? { replaceNotes: rawHook.replaceNotes } : {}),
+      ...(rawHook.replaceKnownBy !== undefined ? { replaceKnownBy: rawHook.replaceKnownBy } : {}),
     };
   });
   const summary = input.chapterSummary
@@ -607,6 +612,10 @@ export async function getBookContext(
     readonly factSubjects?: ReadonlyArray<string>;
     readonly factQuery?: string;
     readonly summaryWindow?: number;
+    readonly view?: ContextViewMode;
+    readonly pov?: string;
+    readonly includeHookEvidence?: boolean;
+    readonly evidenceHookIds?: ReadonlyArray<string>;
   } = {},
 ) {
   const bookId = await resolveLongformBookId(projectRoot, input.bookId);
@@ -683,11 +692,37 @@ export async function getBookContext(
         { subjects: input.factSubjects, query: input.factQuery },
       )
     : undefined;
-  const hooks = liveState
+  const rawHooks = liveState
     ? (input.includeClosedHooks
         ? liveState.hooks.hooks
         : liveState.hooks.hooks.filter((hook) => hook.status !== "resolved" && hook.status !== "superseded"))
     : [];
+  const viewMode: ContextViewMode = input.view ?? "director";
+  const epistemicProjection = liveState
+    ? projectHooksForEpistemicView(rawHooks, {
+        currentChapter: nextChapterNumber,
+        view: viewMode,
+        pov: input.pov,
+      })
+    : null;
+  const hooks = epistemicProjection ? epistemicProjection.hooks : [];
+  const shouldIncludeEpistemicGuard = Boolean(
+    epistemicProjection
+    && (
+      viewMode === "writer"
+      || Boolean(input.pov?.trim())
+      || epistemicProjection.epistemicGuard.withheldPayoffCount > 0
+      || epistemicProjection.epistemicGuard.povUnawareBoundaries.length > 0
+      || epistemicProjection.epistemicGuard.generalBoundaries.length > 0
+    ),
+  );
+  const hookVerbatimEvidence = liveState && (input.includeHookEvidence || (input.evidenceHookIds?.length ?? 0) > 0)
+    ? await collectHookVerbatimEvidence({
+        bookDir,
+        hooks: liveState.hooks.hooks,
+        hookIds: input.evidenceHookIds,
+      })
+    : undefined;
 
   const allSummaries = liveState ? liveState.chapterSummaries.rows : [];
   const summaryWindow = input.summaryWindow === undefined
@@ -790,6 +825,7 @@ export async function getBookContext(
           activeFacts,
           ...(historicalFacts ? { historicalFacts } : {}),
           hooks,
+          ...(hookVerbatimEvidence ? { hookVerbatimEvidence } : {}),
           summaryWindowInfo: {
             returned: chapterSummaries.length,
             total: allSummaries.length,
@@ -800,6 +836,7 @@ export async function getBookContext(
           chapterSummaries,
         }
       : null,
+    ...(shouldIncludeEpistemicGuard && epistemicProjection ? { epistemicGuard: epistemicProjection.epistemicGuard } : {}),
     ...(stateHealth ? { stateHealth } : {}),
     chapters: sortedChapters.map((c) => ({
       number: c.number,
@@ -926,6 +963,10 @@ export async function inspectBookState(
     readonly query?: string;
     readonly summaryFromChapter?: number;
     readonly summaryToChapter?: number;
+    readonly view?: ContextViewMode;
+    readonly pov?: string;
+    readonly includeHookEvidence?: boolean;
+    readonly evidenceHookIds?: ReadonlyArray<string>;
   } = {},
 ) {
   const bookId = await resolveLongformBookId(projectRoot, input.bookId);
@@ -964,6 +1005,26 @@ export async function inspectBookState(
   const stateHealth = analyzeRuntimeStateHealth(snapshot, {
     currentChapter: snapshot.manifest.lastAppliedChapter,
   });
+  const viewMode: ContextViewMode = input.view ?? "director";
+  const epistemicProjection = projectHooksForEpistemicView(snapshot.hooks.hooks, {
+    currentChapter: snapshot.manifest.lastAppliedChapter,
+    view: viewMode,
+    pov: input.pov,
+  });
+  const shouldIncludeEpistemicGuard = (
+    viewMode === "writer"
+    || Boolean(input.pov?.trim())
+    || epistemicProjection.epistemicGuard.withheldPayoffCount > 0
+    || epistemicProjection.epistemicGuard.povUnawareBoundaries.length > 0
+    || epistemicProjection.epistemicGuard.generalBoundaries.length > 0
+  );
+  const hookVerbatimEvidence = (input.includeHookEvidence || (input.evidenceHookIds?.length ?? 0) > 0)
+    ? await collectHookVerbatimEvidence({
+        bookDir,
+        hooks: snapshot.hooks.hooks,
+        hookIds: input.evidenceHookIds,
+      })
+    : undefined;
 
   return {
     projectRoot,
@@ -977,8 +1038,10 @@ export async function inspectBookState(
     totalActiveFactCount: allActiveFacts.length,
     activeFacts,
     ...(historicalFacts ? { historicalFacts } : { historicalFactCount: allHistoricalFacts.length }),
-    hooks: snapshot.hooks.hooks,
+    hooks: epistemicProjection.hooks,
+    ...(hookVerbatimEvidence ? { hookVerbatimEvidence } : {}),
     chapterSummaries,
+    ...(shouldIncludeEpistemicGuard ? { epistemicGuard: epistemicProjection.epistemicGuard } : {}),
     stateHealth,
   };
 }

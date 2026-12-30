@@ -95,6 +95,9 @@ function createCanonicalHook(params: {
   readonly chapter: number;
   readonly existingIds: ReadonlySet<string>;
 }): HookRecord {
+  const knownBy = params.candidate.knownBy
+    ?.map((entry) => entry.trim())
+    .filter(Boolean);
   return {
     hookId: buildCanonicalHookId(params.candidate, params.existingIds),
     startChapter: params.chapter,
@@ -103,6 +106,8 @@ function createCanonicalHook(params: {
     lastAdvancedChapter: params.chapter,
     expectedPayoff: params.candidate.expectedPayoff.trim(),
     notes: params.candidate.notes.trim(),
+    ...(knownBy !== undefined ? { knownBy: [...new Set(knownBy)] } : {}),
+    ...(params.candidate.revealAfterChapter !== undefined ? { revealAfterChapter: params.candidate.revealAfterChapter } : {}),
   };
 }
 
@@ -123,7 +128,7 @@ function buildCanonicalHookId(
 }
 
 function replaceWorkingHook(workingHooks: HookRecord[], hook: HookUpsertInput): void {
-  const { replaceExpectedPayoff: _rp, replaceNotes: _rn, ...stored } = hook;
+  const { replaceExpectedPayoff: _rp, replaceNotes: _rn, replaceKnownBy: _rk, ...stored } = hook;
   const index = workingHooks.findIndex((candidate) => candidate.hookId === stored.hookId);
   if (index >= 0) {
     workingHooks[index] = stored;

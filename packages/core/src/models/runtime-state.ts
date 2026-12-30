@@ -26,6 +26,8 @@ export const HookRecordSchema = z.object({
   notes: z.string(),
   dependsOn: z.array(z.string().min(1)).optional(),
   paysOffInArc: z.string().optional(),
+  knownBy: z.array(z.string().min(1)).optional(),
+  revealAfterChapter: z.number().int().min(1).optional(),
 }).strict();
 
 export type HookRecord = z.infer<typeof HookRecordSchema>;
@@ -103,6 +105,7 @@ export type StateFactOps = z.infer<typeof StateFactOpsSchema>;
 export const HookUpsertInputSchema = HookRecordSchema.extend({
   replaceExpectedPayoff: z.boolean().optional(),
   replaceNotes: z.boolean().optional(),
+  replaceKnownBy: z.boolean().optional(),
 }).strict();
 
 export type HookUpsertInput = z.infer<typeof HookUpsertInputSchema>;
@@ -120,6 +123,8 @@ export const NewHookCandidateSchema = z.object({
   type: z.string().min(1),
   expectedPayoff: z.string().min(1),
   notes: z.string(),
+  knownBy: z.array(z.string().min(1)).optional(),
+  revealAfterChapter: z.number().int().min(1).optional(),
 }).strict();
 
 export type NewHookCandidate = z.infer<typeof NewHookCandidateSchema>;
