@@ -5,6 +5,7 @@ import {
   RuntimeStateDeltaSchema,
   StateManifestSchema,
   type HookRecord,
+  type HookUpsertInput,
   type ChapterSummariesState,
   type CurrentStateState,
   type HooksState,
@@ -88,7 +89,7 @@ function applyHookOps(hooksState: HooksState, delta: RuntimeStateDelta): HooksSt
       continue;
     }
 
-    hooksById.set(hook.hookId, { ...hook });
+    hooksById.set(hook.hookId, toStoredHookRecord(hook));
   }
 
   for (const hookId of delta.hookOps.resolve) {
@@ -127,7 +128,63 @@ function applyHookOps(hooksState: HooksState, delta: RuntimeStateDelta): HooksSt
   };
 }
 
-function mergeHookRecord(existing: HookRecord, incoming: HookRecord): HookRecord {
+const MAX_HOOK_NOTE_LINES = 6;
+
+function toStoredHookRecord(hook: HookUpsertInput): HookRecord {
+  const { replaceExpectedPayoff: _rp, replaceNotes: _rn, ...stored } = hook;
+  return {
+    ...stored,
+    type: stored.type.trim(),
+    expectedPayoff: stored.expectedPayoff.trim(),
+    notes: stored.notes.trim(),
+  };
+}
+
+function normalizePayoffForComparison(text: string): string {
+  return text.trim().replace(/[。！？!?.]+$/u, "").trim();
+}
+
+function mergeHookExpectedPayoff(existing: string, incoming: string, forceReplace?: boolean): string {
+  const prev = existing.trim();
+  const next = incoming.trim();
+  if (forceReplace) return next || prev;
+  if (!prev) return next;
+  if (!next) return prev;
+  const normPrev = normalizePayoffForComparison(prev);
+  const normNext = normalizePayoffForComparison(next);
+  if (normNext === normPrev) return next;
+  // Allow additive refinements that preserve the original payoff contract;
+  // protect against casual short overwrites unless replaceExpectedPayoff is explicitly true.
+  if (normPrev && normNext.includes(normPrev)) return next;
+  return prev;
+}
+
+function mergeHookNotes(existing: string, incoming: string, forceReplace?: boolean): string {
+  const prev = existing.trim();
+  const next = incoming.trim();
+  if (forceReplace) return next || prev;
+  if (!prev) return next;
+  if (!next) return prev;
+  if (next.includes(prev)) return next;
+
+  const prevLines = prev.split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
+  const seen = new Set(prevLines);
+  const nextLines = next.split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
+  const merged = [...prevLines];
+  for (const line of nextLines) {
+    if (!seen.has(line)) {
+      seen.add(line);
+      merged.push(line);
+    }
+  }
+  if (merged.length <= MAX_HOOK_NOTE_LINES) {
+    return merged.join("\n");
+  }
+  // Keep the founding premise line plus the most recent progress lines.
+  return [merged[0]!, ...merged.slice(-(MAX_HOOK_NOTE_LINES - 1))].join("\n");
+}
+
+function mergeHookRecord(existing: HookRecord, incoming: HookUpsertInput): HookRecord {
   if (existing.status === "superseded") return existing;
   if (incoming.status === "superseded") {
     if (existing.status === "resolved") throw Object.assign(new Error(`Cannot withdraw resolved history ${existing.hookId}`), { code: "HOOK_RESOLVED_HISTORY" });
@@ -135,15 +192,19 @@ function mergeHookRecord(existing: HookRecord, incoming: HookRecord): HookRecord
     return { ...existing, status: "superseded", notes: `${existing.notes}\n${incoming.notes.trim()}`.trim() };
   }
   const advanced = Math.max(existing.lastAdvancedChapter, incoming.lastAdvancedChapter);
+  const dependsOn = incoming.dependsOn ?? existing.dependsOn;
+  const paysOffInArc = incoming.paysOffInArc?.trim() || existing.paysOffInArc;
 
   return {
-    ...existing,
+    hookId: existing.hookId,
     startChapter: Math.min(existing.startChapter, incoming.startChapter),
     type: incoming.type.trim() || existing.type,
     status: existing.status === "resolved" ? "resolved" : incoming.status,
     lastAdvancedChapter: advanced,
-    expectedPayoff: incoming.expectedPayoff.trim() || existing.expectedPayoff,
-    notes: incoming.notes.trim() || existing.notes,
+    expectedPayoff: mergeHookExpectedPayoff(existing.expectedPayoff, incoming.expectedPayoff, incoming.replaceExpectedPayoff),
+    notes: mergeHookNotes(existing.notes, incoming.notes, incoming.replaceNotes),
+    ...(dependsOn !== undefined ? { dependsOn } : {}),
+    ...(paysOffInArc !== undefined ? { paysOffInArc } : {}),
   };
 }
 
@@ -176,9 +237,11 @@ function applyFactOps(
     };
     const exact = nextFacts.some((candidate) => active(candidate) && sameKey(candidate, fact));
     if (exact) continue;
-    for (const candidate of nextFacts) {
-      if (active(candidate) && candidate.subject === fact.subject && candidate.predicate === fact.predicate) {
-        candidate.validUntilChapter = Math.max(0, delta.chapter - 1);
+    if (input.mode !== "append") {
+      for (const candidate of nextFacts) {
+        if (active(candidate) && candidate.subject === fact.subject && candidate.predicate === fact.predicate) {
+          candidate.validUntilChapter = Math.max(0, delta.chapter - 1);
+        }
       }
     }
     nextFacts.push({

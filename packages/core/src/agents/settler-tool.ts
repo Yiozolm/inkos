@@ -19,6 +19,12 @@ const HookRecordToolSchema = Type.Object({
   notes: Type.String(),
   dependsOn: Type.Optional(Type.Array(Type.String())),
   paysOffInArc: Type.Optional(Type.String()),
+  replaceExpectedPayoff: Type.Optional(Type.Boolean({
+    description: "Set true only when intentionally replacing the original expectedPayoff contract; otherwise existing expectedPayoff is preserved against accidental shrinking.",
+  })),
+  replaceNotes: Type.Optional(Type.Boolean({
+    description: "Set true only to overwrite existing notes completely; by default new progress notes are appended cleanly.",
+  })),
 });
 
 const ChapterSummaryToolSchema = Type.Object({
@@ -35,6 +41,9 @@ const StateFactToolSchema = Type.Object({
   subject: Type.String({ minLength: 1, description: "Stable entity or scope the fact describes." }),
   predicate: Type.String({ minLength: 1, description: "Natural-language relation or state name." }),
   object: Type.String({ minLength: 1, description: "Value explicitly established by the chapter." }),
+  mode: Type.Optional(Type.Union([Type.Literal("replace"), Type.Literal("append")], {
+    description: 'Use "replace" (default) for single-valued state (location, rank, status); use "append" for parallel multi-valued facts (skills, items, memories, secrets, relationships) so prior active values with the same subject+predicate are preserved.',
+  })),
 });
 
 const StateFactSelectorToolSchema = Type.Object({
@@ -107,20 +116,35 @@ export function createSettlementTools(
   const tools: AgentTool[] = [
     recorded.tool("record_chapter_fact","Record a fact established by this chapter.",StateFactToolSchema,
       fact=>changes=>changes.factOps.upsert.push(fact)),
-    recorded.tool("expire_chapter_fact","Identify a prior active fact superseded or ended by this chapter. subject and predicate (and object if supplied) must match an active baseline fact exactly.",StateFactSelectorToolSchema,
+    recorded.tool("expire_chapter_fact","Identify a prior active fact superseded or ended by this chapter. subject and predicate (and object when multiple active facts share the same subject+predicate) must match an active baseline fact exactly.",StateFactSelectorToolSchema,
       selector=>{
-        if (activeBaselineFacts !== undefined && !activeBaselineFacts.some((fact) => matchesActiveFact(fact, selector))) {
-          const details = {
-            code: "STATE_FACT_SELECTOR_UNMATCHED",
-            selector: {
-              subject: selector.subject.trim(),
-              predicate: selector.predicate.trim(),
-              ...(selector.object !== undefined ? { object: selector.object.trim() } : {}),
-            },
-            candidates: candidateActiveFacts(activeBaselineFacts, selector),
-            instruction: "expire_chapter_fact must match an active baseline fact using its exact subject and predicate (and object if supplied). Copy the exact keys from candidates and resubmit.",
-          };
-          throw Object.assign(new Error(JSON.stringify(details)), details);
+        if (activeBaselineFacts !== undefined) {
+          const matches = activeBaselineFacts.filter((fact) => matchesActiveFact(fact, selector));
+          if (matches.length === 0) {
+            const details = {
+              code: "STATE_FACT_SELECTOR_UNMATCHED",
+              selector: {
+                subject: selector.subject.trim(),
+                predicate: selector.predicate.trim(),
+                ...(selector.object !== undefined ? { object: selector.object.trim() } : {}),
+              },
+              candidates: candidateActiveFacts(activeBaselineFacts, selector),
+              instruction: "expire_chapter_fact must match an active baseline fact using its exact subject and predicate (and object if supplied). Copy the exact keys from candidates and resubmit.",
+            };
+            throw Object.assign(new Error(JSON.stringify(details)), details);
+          }
+          if (selector.object === undefined && matches.length > 1) {
+            const details = {
+              code: "STATE_FACT_SELECTOR_AMBIGUOUS",
+              selector: {
+                subject: selector.subject.trim(),
+                predicate: selector.predicate.trim(),
+              },
+              candidates: matches.map((fact) => ({ subject: fact.subject, predicate: fact.predicate, object: fact.object })),
+              instruction: "Multiple active facts share this subject and predicate. Supply the exact object from candidates so only the intended fact is expired.",
+            };
+            throw Object.assign(new Error(JSON.stringify(details)), details);
+          }
         }
         return changes=>changes.factOps.expire.push(selector);
       }),

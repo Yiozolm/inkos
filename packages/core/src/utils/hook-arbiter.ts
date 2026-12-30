@@ -1,6 +1,7 @@
 import {
   RuntimeStateDeltaSchema,
   type HookRecord,
+  type HookUpsertInput,
   type NewHookCandidate,
   type RuntimeStateDelta,
 } from "../models/runtime-state.js";
@@ -23,9 +24,9 @@ export function arbitrateRuntimeStateDeltaHooks(params: {
   readonly decisions: ReadonlyArray<HookArbiterDecision>;
 } {
   const delta = RuntimeStateDeltaSchema.parse(params.delta);
-  const workingHooks = params.hooks.map((hook) => ({ ...hook }));
+  const workingHooks: HookRecord[] = params.hooks.map((hook) => ({ ...hook }));
   const knownHookIds = new Set(workingHooks.map((hook) => hook.hookId));
-  const upsertsById = new Map<string, HookRecord>();
+  const upsertsById = new Map<string, HookUpsertInput>();
   const mentions = uniqueHookIds(delta.hookOps.mention, "mention");
   const resolves = uniqueHookIds(delta.hookOps.resolve, "resolve");
   const defers = uniqueHookIds(delta.hookOps.defer, "defer");
@@ -121,17 +122,18 @@ function buildCanonicalHookId(
   return next;
 }
 
-function replaceWorkingHook(workingHooks: HookRecord[], hook: HookRecord): void {
-  const index = workingHooks.findIndex((candidate) => candidate.hookId === hook.hookId);
+function replaceWorkingHook(workingHooks: HookRecord[], hook: HookUpsertInput): void {
+  const { replaceExpectedPayoff: _rp, replaceNotes: _rn, ...stored } = hook;
+  const index = workingHooks.findIndex((candidate) => candidate.hookId === stored.hookId);
   if (index >= 0) {
-    workingHooks[index] = hook;
+    workingHooks[index] = stored;
     return;
   }
 
-  workingHooks.push(hook);
+  workingHooks.push(stored);
 }
 
-function sortHooks(left: HookRecord, right: HookRecord): number {
+function sortHooks(left: HookUpsertInput, right: HookUpsertInput): number {
   return left.startChapter - right.startChapter
     || left.lastAdvancedChapter - right.lastAdvancedChapter
     || left.hookId.localeCompare(right.hookId);

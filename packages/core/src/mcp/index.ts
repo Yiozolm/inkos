@@ -18,6 +18,7 @@ export {
   renameHostEntity,
   exportHostBook,
   rollbackHostBook,
+  type HostHookUpsertInput,
   type HostStateDeltaInput,
 } from "./operations.js";
 export type {

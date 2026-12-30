@@ -8,11 +8,13 @@ import {
   type ChapterSummaryRow,
   type CurrentStateFact,
   type HookRecord,
+  type HookUpsertInput,
   type NewHookCandidate,
   type RuntimeStateDelta,
   type StateFactInput,
   type StateFactSelector,
 } from "../models/runtime-state.js";
+import { analyzeRuntimeStateHealth } from "../state/state-health.js";
 import { StateManager } from "../state/manager.js";
 import {
   buildRuntimeStateArtifacts,
@@ -58,6 +60,10 @@ const CORE_CANON_FILES = [
   "story/fanfic_canon.md",
 ] as const;
 
+export type HostHookUpsertInput = Partial<Omit<HookUpsertInput, "hookId">> & {
+  readonly hookId: string;
+};
+
 export interface HostStateDeltaInput {
   readonly chapter?: number;
   readonly factOps?: {
@@ -65,7 +71,7 @@ export interface HostStateDeltaInput {
     readonly expire?: ReadonlyArray<StateFactSelector>;
   };
   readonly hookOps?: {
-    readonly upsert?: ReadonlyArray<HookRecord>;
+    readonly upsert?: ReadonlyArray<HostHookUpsertInput>;
     readonly mention?: ReadonlyArray<string>;
     readonly resolve?: ReadonlyArray<string>;
     readonly defer?: ReadonlyArray<string>;
@@ -290,7 +296,8 @@ function validateExpireSelectors(
     (fact) => fact.validUntilChapter === null || fact.validUntilChapter >= delta.chapter,
   );
   for (const selector of delta.factOps.expire) {
-    if (!activeFacts.some((fact) => matchesActiveFact(fact, selector))) {
+    const matches = activeFacts.filter((fact) => matchesActiveFact(fact, selector));
+    if (matches.length === 0) {
       throw new InkosMcpOperationError(
         "STATE_FACT_SELECTOR_UNMATCHED",
         `factOps.expire selector (${selector.subject} / ${selector.predicate}) did not match any active baseline fact at chapter ${delta.chapter}.`,
@@ -306,6 +313,25 @@ function validateExpireSelectors(
         },
       );
     }
+    if (selector.object === undefined && matches.length > 1) {
+      throw new InkosMcpOperationError(
+        "STATE_FACT_SELECTOR_AMBIGUOUS",
+        `factOps.expire selector (${selector.subject} / ${selector.predicate}) matched ${matches.length} active facts at chapter ${delta.chapter}. Supply exact object to expire only the intended fact.`,
+        {
+          chapter: delta.chapter,
+          selector: {
+            subject: selector.subject.trim(),
+            predicate: selector.predicate.trim(),
+          },
+          candidates: matches.map((fact) => ({
+            subject: fact.subject,
+            predicate: fact.predicate,
+            object: fact.object,
+          })),
+          instruction: "Provide the exact object value from candidates so parallel multi-valued facts are not accidentally wiped.",
+        },
+      );
+    }
   }
 }
 
@@ -313,8 +339,35 @@ export function normalizeHostStateDelta(
   input: HostStateDeltaInput,
   fallbackChapter: number,
   fallbackTitle?: string,
+  baseline?: RuntimeStateSnapshot,
 ): RuntimeStateDelta {
   const chapter = input.chapter ?? fallbackChapter;
+  const baselineHooks = new Map((baseline?.hooks.hooks ?? []).map((hook) => [hook.hookId, hook]));
+  const normalizedHookUpserts = (input.hookOps?.upsert ?? []).map((rawHook) => {
+    const existing = baselineHooks.get(rawHook.hookId);
+    if (!existing) {
+      return rawHook;
+    }
+    const status = rawHook.status ?? existing.status;
+    const defaultLastAdvanced = status === "deferred"
+      ? existing.lastAdvancedChapter
+      : (rawHook.notes?.trim() || status !== existing.status
+          ? Math.max(existing.lastAdvancedChapter, chapter)
+          : existing.lastAdvancedChapter);
+    return {
+      hookId: rawHook.hookId,
+      startChapter: rawHook.startChapter ?? existing.startChapter,
+      type: rawHook.type ?? existing.type,
+      status,
+      lastAdvancedChapter: rawHook.lastAdvancedChapter ?? defaultLastAdvanced,
+      expectedPayoff: rawHook.expectedPayoff ?? "",
+      notes: rawHook.notes ?? "",
+      ...(rawHook.dependsOn !== undefined ? { dependsOn: rawHook.dependsOn } : {}),
+      ...(rawHook.paysOffInArc !== undefined ? { paysOffInArc: rawHook.paysOffInArc } : {}),
+      ...(rawHook.replaceExpectedPayoff !== undefined ? { replaceExpectedPayoff: rawHook.replaceExpectedPayoff } : {}),
+      ...(rawHook.replaceNotes !== undefined ? { replaceNotes: rawHook.replaceNotes } : {}),
+    };
+  });
   const summary = input.chapterSummary
     ? {
         chapter: input.chapterSummary.chapter ?? chapter,
@@ -335,7 +388,7 @@ export function normalizeHostStateDelta(
       expire: input.factOps?.expire ?? [],
     },
     hookOps: {
-      upsert: input.hookOps?.upsert ?? [],
+      upsert: normalizedHookUpserts,
       mention: input.hookOps?.mention ?? [],
       resolve: input.hookOps?.resolve ?? [],
       defer: input.hookOps?.defer ?? [],
@@ -506,6 +559,41 @@ export async function listWorksStatus(projectRoot: string, profileId?: string) {
   };
 }
 
+const DEFAULT_CONTEXT_ACTIVE_FACT_LIMIT = 120;
+const DEFAULT_CONTEXT_SUMMARY_WINDOW = 40;
+
+function filterFacts(
+  facts: ReadonlyArray<CurrentStateFact>,
+  options: {
+    readonly subjects?: ReadonlyArray<string>;
+    readonly predicate?: string;
+    readonly query?: string;
+  },
+): CurrentStateFact[] {
+  const normalizedSubjects = (options.subjects ?? [])
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean);
+  const normalizedPredicate = options.predicate?.trim().toLowerCase();
+  const normalizedQuery = options.query?.trim().toLowerCase();
+
+  return facts.filter((fact) => {
+    if (normalizedSubjects.length > 0) {
+      const subjectLower = fact.subject.toLowerCase();
+      if (!normalizedSubjects.some((needle) => subjectLower === needle || subjectLower.includes(needle))) {
+        return false;
+      }
+    }
+    if (normalizedPredicate && !fact.predicate.toLowerCase().includes(normalizedPredicate)) {
+      return false;
+    }
+    if (normalizedQuery) {
+      const haystack = `${fact.subject}\n${fact.predicate}\n${fact.object}`.toLowerCase();
+      if (!haystack.includes(normalizedQuery)) return false;
+    }
+    return true;
+  });
+}
+
 export async function getBookContext(
   projectRoot: string,
   input: {
@@ -515,6 +603,10 @@ export async function getBookContext(
     readonly recentChapterCount?: number;
     readonly includeHistoricalFacts?: boolean;
     readonly includeClosedHooks?: boolean;
+    readonly activeFactLimit?: number;
+    readonly factSubjects?: ReadonlyArray<string>;
+    readonly factQuery?: string;
+    readonly summaryWindow?: number;
   } = {},
 ) {
   const bookId = await resolveLongformBookId(projectRoot, input.bookId);
@@ -531,22 +623,86 @@ export async function getBookContext(
   ]);
 
   const sortedChapters = [...chapters].sort((a, b) => a.number - b.number);
+  const latestChapterNumber = sortedChapters.at(-1)?.number ?? 0;
   const pendingProjectionChapter = liveState
     ? await firstPendingChapterProjection(bookDir, sortedChapters, liveState)
     : (sortedChapters.length > 0 ? sortedChapters[0]!.number : undefined);
   const nextChapterNumber = await state.getNextChapterNumber(bookId);
 
-  const activeFacts = liveState
+  const allActiveFacts = liveState
     ? liveState.currentState.facts.filter((fact) => fact.validUntilChapter === null)
     : [];
+  const filteredActiveFacts = filterFacts(allActiveFacts, {
+    subjects: input.factSubjects,
+    query: input.factQuery,
+  });
+  const factLimit = input.activeFactLimit === undefined
+    ? DEFAULT_CONTEXT_ACTIVE_FACT_LIMIT
+    : Math.max(0, input.activeFactLimit);
+  const factTruncated = factLimit > 0 && filteredActiveFacts.length > factLimit;
+  const activeFacts = factTruncated
+    ? [...filteredActiveFacts]
+        .sort((left, right) => (
+          right.validFromChapter - left.validFromChapter
+          || right.sourceChapter - left.sourceChapter
+          || left.subject.localeCompare(right.subject)
+          || left.predicate.localeCompare(right.predicate)
+          || left.object.localeCompare(right.object)
+        ))
+        .slice(0, factLimit)
+        .sort((left, right) => (
+          left.validFromChapter - right.validFromChapter
+          || left.subject.localeCompare(right.subject)
+          || left.predicate.localeCompare(right.predicate)
+        ))
+    : filteredActiveFacts;
+
+  let omittedSubjectCounts: Array<{ readonly subject: string; readonly count: number }> | undefined;
+  if (factTruncated) {
+    const includedKeys = new Set(activeFacts.map((fact) => `${fact.subject}\0${fact.predicate}\0${fact.object}\0${fact.validFromChapter}`));
+    const omittedMap = new Map<string, number>();
+    for (const fact of filteredActiveFacts) {
+      const key = `${fact.subject}\0${fact.predicate}\0${fact.object}\0${fact.validFromChapter}`;
+      if (includedKeys.has(key)) continue;
+      omittedMap.set(fact.subject, (omittedMap.get(fact.subject) ?? 0) + 1);
+    }
+    omittedSubjectCounts = [...omittedMap.entries()]
+      .map(([subject, count]) => ({ subject, count }))
+      .sort((a, b) => b.count - a.count || a.subject.localeCompare(b.subject))
+      .slice(0, 30);
+  }
+
+  const oldestIncludedFactChapter = activeFacts.reduce<number | null>(
+    (min, fact) => (min === null ? fact.validFromChapter : Math.min(min, fact.validFromChapter)),
+    null,
+  );
+
   const historicalFacts = liveState && input.includeHistoricalFacts
-    ? liveState.currentState.facts.filter((fact) => fact.validUntilChapter !== null)
+    ? filterFacts(
+        liveState.currentState.facts.filter((fact) => fact.validUntilChapter !== null),
+        { subjects: input.factSubjects, query: input.factQuery },
+      )
     : undefined;
   const hooks = liveState
     ? (input.includeClosedHooks
         ? liveState.hooks.hooks
         : liveState.hooks.hooks.filter((hook) => hook.status !== "resolved" && hook.status !== "superseded"))
     : [];
+
+  const allSummaries = liveState ? liveState.chapterSummaries.rows : [];
+  const summaryWindow = input.summaryWindow === undefined
+    ? DEFAULT_CONTEXT_SUMMARY_WINDOW
+    : Math.max(0, input.summaryWindow);
+  const summaryTruncated = summaryWindow > 0 && allSummaries.length > summaryWindow;
+  const chapterSummaries = summaryTruncated
+    ? allSummaries.slice(-summaryWindow)
+    : allSummaries;
+
+  const stateHealth = liveState
+    ? analyzeRuntimeStateHealth(liveState, {
+        currentChapter: Math.max(latestChapterNumber, liveState.manifest.lastAppliedChapter),
+      })
+    : null;
 
   const storyDocuments: Record<string, string> = {};
   const requestedPaths = new Set<string>();
@@ -621,14 +777,30 @@ export async function getBookContext(
     runtimeState: liveState
       ? {
           manifest: liveState.manifest,
-          activeFactCount: activeFacts.length,
+          activeFactCount: allActiveFacts.length,
           totalFactCount: liveState.currentState.facts.length,
+          activeFactWindow: {
+            returned: activeFacts.length,
+            matched: filteredActiveFacts.length,
+            totalActive: allActiveFacts.length,
+            truncated: factTruncated,
+            oldestIncludedChapter: oldestIncludedFactChapter,
+            ...(omittedSubjectCounts ? { omittedSubjectCounts } : {}),
+          },
           activeFacts,
           ...(historicalFacts ? { historicalFacts } : {}),
           hooks,
-          chapterSummaries: liveState.chapterSummaries.rows,
+          summaryWindowInfo: {
+            returned: chapterSummaries.length,
+            total: allSummaries.length,
+            truncated: summaryTruncated,
+            earliestIncludedChapter: chapterSummaries[0]?.chapter ?? null,
+            latestIncludedChapter: chapterSummaries.at(-1)?.chapter ?? null,
+          },
+          chapterSummaries,
         }
       : null,
+    ...(stateHealth ? { stateHealth } : {}),
     chapters: sortedChapters.map((c) => ({
       number: c.number,
       title: c.title,
@@ -749,6 +921,11 @@ export async function inspectBookState(
     readonly bookId?: string;
     readonly snapshotChapter?: number;
     readonly includeHistoricalFacts?: boolean;
+    readonly subject?: string;
+    readonly predicate?: string;
+    readonly query?: string;
+    readonly summaryFromChapter?: number;
+    readonly summaryToChapter?: number;
   } = {},
 ) {
   const bookId = await resolveLongformBookId(projectRoot, input.bookId);
@@ -771,8 +948,22 @@ export async function inspectBookState(
 
   const validationIssues = validateRuntimeState(snapshot);
   const pendingProjectionChapter = await firstPendingChapterProjection(bookDir, chapters, live);
-  const activeFacts = snapshot.currentState.facts.filter((fact) => fact.validUntilChapter === null);
-  const historicalFacts = snapshot.currentState.facts.filter((fact) => fact.validUntilChapter !== null);
+  const allActiveFacts = snapshot.currentState.facts.filter((fact) => fact.validUntilChapter === null);
+  const allHistoricalFacts = snapshot.currentState.facts.filter((fact) => fact.validUntilChapter !== null);
+  const filterSpec = {
+    subjects: input.subject ? [input.subject] : undefined,
+    predicate: input.predicate,
+    query: input.query,
+  };
+  const activeFacts = filterFacts(allActiveFacts, filterSpec);
+  const historicalFacts = input.includeHistoricalFacts ? filterFacts(allHistoricalFacts, filterSpec) : undefined;
+  const chapterSummaries = snapshot.chapterSummaries.rows.filter((row) => (
+    (input.summaryFromChapter === undefined || row.chapter >= input.summaryFromChapter)
+    && (input.summaryToChapter === undefined || row.chapter <= input.summaryToChapter)
+  ));
+  const stateHealth = analyzeRuntimeStateHealth(snapshot, {
+    currentChapter: snapshot.manifest.lastAppliedChapter,
+  });
 
   return {
     projectRoot,
@@ -783,10 +974,12 @@ export async function inspectBookState(
     pendingProjectionChapter: pendingProjectionChapter ?? null,
     snapshotChapters: snapshots,
     validationIssues,
+    totalActiveFactCount: allActiveFacts.length,
     activeFacts,
-    ...(input.includeHistoricalFacts ? { historicalFacts } : { historicalFactCount: historicalFacts.length }),
+    ...(historicalFacts ? { historicalFacts } : { historicalFactCount: allHistoricalFacts.length }),
     hooks: snapshot.hooks.hooks,
-    chapterSummaries: snapshot.chapterSummaries.rows,
+    chapterSummaries,
+    stateHealth,
   };
 }
 
@@ -865,7 +1058,7 @@ export async function commitHostChapter(
       );
     }
 
-    const delta = normalizeHostStateDelta(input.runtimeStateDelta, input.chapterNumber, title);
+    const delta = normalizeHostStateDelta(input.runtimeStateDelta, input.chapterNumber, title, liveState);
     if (delta.chapter !== input.chapterNumber) {
       throw new InkosMcpOperationError(
         "STATE_DELTA_CHAPTER_MISMATCH",
@@ -1019,7 +1212,7 @@ export async function patchHostChapter(
         chapterNumber: input.chapterNumber,
         language: book.language,
       });
-      const delta = normalizeHostStateDelta(input.runtimeStateDelta, input.chapterNumber, existingMeta?.title);
+      const delta = normalizeHostStateDelta(input.runtimeStateDelta, input.chapterNumber, existingMeta?.title, baseline);
       validateExpireSelectors(baseline, delta);
       projectionArtifacts = buildRuntimeStateArtifactsFromSnapshot({
         snapshot: baseline,
@@ -1136,7 +1329,7 @@ export async function replaceHostChapter(
         chapterNumber: input.chapterNumber,
         language: book.language,
       });
-      const delta = normalizeHostStateDelta(input.runtimeStateDelta, input.chapterNumber, title);
+      const delta = normalizeHostStateDelta(input.runtimeStateDelta, input.chapterNumber, title, baseline);
       validateExpireSelectors(baseline, delta);
       projectionArtifacts = buildRuntimeStateArtifactsFromSnapshot({
         snapshot: baseline,
@@ -1240,7 +1433,7 @@ export async function applyHostStateDeltas(
     const chapterByNumber = new Map(chapters.map((entry) => [entry.number, entry]));
     const maxChapterNumber = chapters.reduce((max, entry) => Math.max(max, entry.number), 0);
 
-    const parsedDeltas: RuntimeStateDelta[] = rawDeltas.map((raw, index) => {
+    const orderedRawDeltas = rawDeltas.map((raw, index) => {
       if (raw.chapter === undefined) {
         throw new InkosMcpOperationError("STATE_DELTA_CHAPTER_REQUIRED", `Delta at index ${index} requires chapter.`);
       }
@@ -1252,16 +1445,16 @@ export async function applyHostStateDeltas(
           { bookId, chapterNumber: raw.chapter },
         );
       }
-      return normalizeHostStateDelta(raw, raw.chapter, meta.title);
+      return { raw, chapter: raw.chapter, title: meta.title };
     }).sort((a, b) => a.chapter - b.chapter);
 
-    const first = parsedDeltas[0]!.chapter;
-    const last = parsedDeltas[parsedDeltas.length - 1]!.chapter;
-    for (let i = 0; i < parsedDeltas.length; i += 1) {
-      if (parsedDeltas[i]!.chapter !== first + i) {
+    const first = orderedRawDeltas[0]!.chapter;
+    const last = orderedRawDeltas[orderedRawDeltas.length - 1]!.chapter;
+    for (let i = 0; i < orderedRawDeltas.length; i += 1) {
+      if (orderedRawDeltas[i]!.chapter !== first + i) {
         throw new InkosMcpOperationError(
           "STATE_DELTA_RANGE_NOT_CONSECUTIVE",
-          `Deltas must form a consecutive chapter range without duplicates or gaps (expected ${first + i}, got ${parsedDeltas[i]!.chapter}).`,
+          `Deltas must form a consecutive chapter range without duplicates or gaps (expected ${first + i}, got ${orderedRawDeltas[i]!.chapter}).`,
         );
       }
     }
@@ -1297,8 +1490,10 @@ export async function applyHostStateDeltas(
     }
 
     const bookWrites: AtomicFileWrite[] = [];
+    const appliedChapters: number[] = [];
     let latestArtifacts: RuntimeStateArtifacts | null = null;
-    for (const delta of parsedDeltas) {
+    for (const entry of orderedRawDeltas) {
+      const delta = normalizeHostStateDelta(entry.raw, entry.chapter, entry.title, baseline);
       validateExpireSelectors(baseline, delta);
       const artifacts = buildRuntimeStateArtifactsFromSnapshot({
         snapshot: baseline,
@@ -1309,6 +1504,7 @@ export async function applyHostStateDeltas(
       });
       baseline = artifacts.snapshot;
       latestArtifacts = artifacts;
+      appliedChapters.push(delta.chapter);
       bookWrites.push(...runtimeProjectionWrites(join("story", "snapshots", String(delta.chapter)), artifacts));
     }
 
@@ -1341,7 +1537,7 @@ export async function applyHostStateDeltas(
       kind: "host_state_deltas_applied",
       projectRoot,
       bookId,
-      appliedChapters: parsedDeltas.map((d) => d.chapter),
+      appliedChapters,
       lastAppliedChapter: latestArtifacts!.snapshot.manifest.lastAppliedChapter,
       activeFactCount: latestArtifacts!.snapshot.currentState.facts.filter((f) => f.validUntilChapter === null).length,
       hookCount: latestArtifacts!.snapshot.hooks.hooks.length,

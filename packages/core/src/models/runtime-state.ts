@@ -73,10 +73,14 @@ export const CurrentStateStateSchema = z.object({
 
 export type CurrentStateState = z.infer<typeof CurrentStateStateSchema>;
 
+export const FactUpsertModeSchema = z.enum(["replace", "append"]);
+export type FactUpsertMode = z.infer<typeof FactUpsertModeSchema>;
+
 export const StateFactInputSchema = z.object({
   subject: z.string().min(1),
   predicate: z.string().min(1),
   object: z.string().min(1),
+  mode: FactUpsertModeSchema.optional(),
 }).strict();
 
 export type StateFactInput = z.infer<typeof StateFactInputSchema>;
@@ -96,8 +100,15 @@ export const StateFactOpsSchema = z.object({
 
 export type StateFactOps = z.infer<typeof StateFactOpsSchema>;
 
+export const HookUpsertInputSchema = HookRecordSchema.extend({
+  replaceExpectedPayoff: z.boolean().optional(),
+  replaceNotes: z.boolean().optional(),
+}).strict();
+
+export type HookUpsertInput = z.infer<typeof HookUpsertInputSchema>;
+
 export const HookOpsSchema = z.object({
-  upsert: z.array(HookRecordSchema),
+  upsert: z.array(HookUpsertInputSchema),
   mention: z.array(z.string().min(1)),
   resolve: z.array(z.string().min(1)),
   defer: z.array(z.string().min(1)),

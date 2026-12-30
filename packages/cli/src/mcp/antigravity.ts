@@ -85,9 +85,9 @@ If \`progress.pendingProjectionChapter\` is not \`null\`:
 1. Call \`inkos_read_chapter\` for that chapter (reviewing prose and any \`state-reconciliation\` observations).
 2. Call \`inkos_inspect_state\` with \`snapshotChapter: N - 1\` to inspect the exact active baseline facts and hooks before chapter \`N\`.
 3. Build the grounded \`RuntimeStateDelta\` for chapter \`N\` and call \`inkos_apply_state_delta\` (prefer \`deltas: [{ chapter: N, ... }]\`):
-   - \`factOps.upsert\`: only facts explicitly established in chapter \`N\`.
-   - \`factOps.expire\`: must use the **exact** \`subject\` and \`predicate\` (and optional \`object\`) of an active baseline fact. If rejected with \`STATE_FACT_SELECTOR_UNMATCHED\`, copy the exact key from the returned \`candidates\`.
-   - \`hookOps.upsert\`: reuse existing \`hookId\`s for ongoing promises; use \`hookOps.resolve\` / \`hookOps.defer\` / \`hookOps.mention\` for lifecycle transitions; submit brand-new promises via \`newHookCandidates\`.
+   - \`factOps.upsert\`: only facts explicitly established in chapter \`N\`. Use \`mode: "append"\` for parallel multi-valued facts (skills, items, memories, secrets, relationships) so prior active values with the same \`subject\` + \`predicate\` are not overwritten; keep default \`mode: "replace"\` for single-valued state (location, rank, status). Keep \`subject\` names canonical (check \`stateHealth.possibleSubjectDuplicates\`).
+   - \`factOps.expire\`: must use the **exact** \`subject\` and \`predicate\` (plus \`object\` when multiple active facts share that key). If rejected with \`STATE_FACT_SELECTOR_UNMATCHED\` or \`STATE_FACT_SELECTOR_AMBIGUOUS\`, copy the exact key from the returned \`candidates\`.
+   - \`hookOps.upsert\`: reuse existing \`hookId\`s (partial updates like \`{ hookId, status, notes }\` preserve original \`expectedPayoff\` and append progress notes by default; pass \`replaceExpectedPayoff: true\` / \`replaceNotes: true\` only to intentionally overwrite); resolve overdue hooks flagged in \`stateHealth.staleHooks\`; submit brand-new promises via \`newHookCandidates\`.
    - \`chapterSummary\`: concise single-row summary for \`chapter_summaries.md\`.
 
 ## 3. Authoring & Editing (Preferred Zero-LLM Mode)
