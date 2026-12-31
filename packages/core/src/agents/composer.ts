@@ -100,6 +100,9 @@ export async function composeGovernedChapter(input: ComposeChapterInput): Promis
     input.book.language,
     input.outlineSectionSelector,
     input.memorySemanticSelector,
+    undefined,
+    false,
+    true,
   );
   const referenceContext = await loadReferenceContext(input);
   return persistComposedContext(input, baseContext, referenceContext);
@@ -328,10 +331,10 @@ export class ComposerAgent extends BaseAgent {
     };
     if (contextBudget && !input.outlineSectionSelector && !input.memorySemanticSelector) {
       const reference = await loadReferenceContext(configured);
-      const complete = await this.completeContextWithinBudget(input.bookDir, input.plan, input.book.language, contextBudget, reference.entries);
+      const complete = await this.completeContextWithinBudget(input.bookDir, input.plan, input.book.language, contextBudget, reference.entries, undefined, true);
       if (complete) return persistComposedContext(configured, complete, reference);
       const selected = await collectSelectedContext(join(input.bookDir, "story"), input.plan, input.book.language,
-        configured.outlineSectionSelector, configured.memorySemanticSelector);
+        configured.outlineSectionSelector, configured.memorySemanticSelector, undefined, false, true);
       return persistComposedContext(configured, selected, reference);
     }
     return composeGovernedChapter(configured);
@@ -392,7 +395,7 @@ export class ComposerAgent extends BaseAgent {
 
   private async completeContextWithinBudget(
     bookDir: string, plan: PlanChapterOutput, language: "zh" | "en", budget: ContextBudget,
-    references: ContextPackage["selectedContext"] = [], checkpointChapter?: number,
+    references: ContextPackage["selectedContext"] = [], checkpointChapter?: number, includePreviousChapters = false,
   ): Promise<Awaited<ReturnType<typeof collectSelectedContext>> | undefined> {
     // Reserve the other half for the consumer's instructions, methods, current
     // manuscript and protocol. This is a context allocation, not a prose limit.
@@ -400,7 +403,7 @@ export class ComposerAgent extends BaseAgent {
     if (contextAllowance <= 0) return undefined;
     const complete = await collectSelectedContext(join(bookDir, "story"), plan, language,
       async request => request.candidates.map(candidate => candidate.source),
-      async request => request.candidates.map(candidate => candidate.id), checkpointChapter, true);
+      async request => request.candidates.map(candidate => candidate.id), checkpointChapter, true, includePreviousChapters);
     const tokens = estimateSelectedContextTokens([...complete.entries, ...references]);
     if (tokens > contextAllowance) return undefined;
     recordExecutionEvidence("context-selection", {scope:"story_context",mode:"complete",estimatedTokens:tokens,budgetTokens:contextAllowance,
@@ -658,6 +661,7 @@ async function collectSelectedContext(
   memorySemanticSelector?: MemorySemanticSelector,
   checkpointChapter?: number,
   includeAllCandidates = false,
+  includePreviousChapters = false,
 ): Promise<{
   readonly entries: ContextPackage["selectedContext"];
   readonly retrievalTrace: MemoryRetrievalTrace;
@@ -803,11 +807,15 @@ async function collectSelectedContext(
       excerpt: `${summary.heading} | ${summary.content}`,
       protection: "compressible" as const,
     }));
+    const previousChapterEntries = includePreviousChapters
+      ? await buildPreviousChapterEntries(dirname(storyDir), plan.intent.chapter, language)
+      : [];
 
     return {
       entries: [
         ...chapterMemoEntry,
         ...entries.filter((entry): entry is NonNullable<typeof entry> => entry !== null),
+        ...previousChapterEntries,
         ...currentStateEntries,
         ...outlineEntries,
         ...canonEntries.filter((entry): entry is NonNullable<typeof entry> => entry !== null),
@@ -820,6 +828,80 @@ async function collectSelectedContext(
       ],
       retrievalTrace: memorySelection.retrievalTrace,
     };
+}
+
+const PREVIOUS_CHAPTER_FULL_CAP = 6_000;
+const PRIOR_CHAPTER_TAIL_CAP = 1_800;
+
+async function readChapterProseBody(bookDir: string, chapterNumber: number): Promise<string | null> {
+  if (chapterNumber < 1) return null;
+  const chaptersDir = join(bookDir, "chapters");
+  const padded = String(chapterNumber).padStart(4, "0");
+  try {
+    const files = await readdir(chaptersDir);
+    const match = files.find((file) => (file.startsWith(`${padded}_`) || file === `${padded}.md`) && file.endsWith(".md"));
+    if (!match) return null;
+    const raw = await readFile(join(chaptersDir, match), "utf-8");
+    const lines = raw.replace(/\r\n/g, "\n").split("\n");
+    const body = (lines[0]?.trim().startsWith("#") ? lines.slice(1) : lines).join("\n").trim();
+    return body || null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+function clampPreviousProse(prose: string, maxChars: number, tailOnly: boolean): string {
+  if (prose.length <= maxChars) return prose;
+  if (tailOnly) {
+    const raw = prose.slice(-maxChars);
+    const breakIdx = raw.indexOf("\n");
+    return (breakIdx > 0 && breakIdx < Math.floor(maxChars * 0.35) ? raw.slice(breakIdx + 1) : raw).trim();
+  }
+  const headCap = Math.min(1_000, Math.floor(maxChars * 0.2));
+  const tailCap = Math.max(500, maxChars - headCap - 20);
+  const head = prose.slice(0, headCap).trim();
+  const tailRaw = prose.slice(-tailCap);
+  const breakIdx = tailRaw.indexOf("\n");
+  const tail = (breakIdx > 0 && breakIdx < Math.floor(tailCap * 0.3) ? tailRaw.slice(breakIdx + 1) : tailRaw).trim();
+  return `${head}\n\n[...]\n\n${tail}`;
+}
+
+async function buildPreviousChapterEntries(
+  bookDir: string,
+  chapterNumber: number,
+  language: "zh" | "en",
+): Promise<ContextPackage["selectedContext"]> {
+  if (chapterNumber <= 1) return [];
+  const entries: Array<ContextPackage["selectedContext"][number]> = [];
+
+  if (chapterNumber >= 3) {
+    const prior = await readChapterProseBody(bookDir, chapterNumber - 2);
+    if (prior) {
+      entries.push({
+        source: `runtime/previous_chapter#${chapterNumber - 2}`,
+        reason: language === "en"
+          ? "Prior chapter prose tail for multi-chapter voice cadence anchoring."
+          : "前两章尾段原文，用于跨章文风节奏与人设语感锚定。",
+        excerpt: clampPreviousProse(prior, PRIOR_CHAPTER_TAIL_CAP, true),
+        protection: "compressible",
+      });
+    }
+  }
+
+  const prev = await readChapterProseBody(bookDir, chapterNumber - 1);
+  if (prev) {
+    entries.push({
+      source: `runtime/previous_chapter#${chapterNumber - 1}`,
+      reason: language === "en"
+        ? "Immediately preceding chapter prose for scene, dialogue, and voice continuity."
+        : "紧邻上一章正文，用于保持场景衔接、对话节奏与文风语感连续性。",
+      excerpt: clampPreviousProse(prev, PREVIOUS_CHAPTER_FULL_CAP, false),
+      protection: "protected",
+    });
+  }
+
+  return entries;
 }
 
 async function selectCurrentStateEntries(params: {

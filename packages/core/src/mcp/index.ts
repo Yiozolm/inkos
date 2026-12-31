@@ -18,8 +18,15 @@ export {
   renameHostEntity,
   exportHostBook,
   rollbackHostBook,
+  importHostManuscript,
+  bootstrapImportedState,
   type HostHookUpsertInput,
   type HostStateDeltaInput,
+  type HostImportManuscriptInput,
+  type HostBootstrapFactInput,
+  type HostBootstrapHookInput,
+  type HostBootstrapSummaryInput,
+  type HostBootstrapImportedStateInput,
 } from "./operations.js";
 export type {
   JsonRpcId,

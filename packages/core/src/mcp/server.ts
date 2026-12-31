@@ -3,9 +3,11 @@ import type { ReviseMode } from "../agents/reviser.js";
 import {
   InkosMcpOperationError,
   applyHostStateDeltas,
+  bootstrapImportedState,
   commitHostChapter,
   exportHostBook,
   getBookContext,
+  importHostManuscript,
   inspectBookState,
   listWorksStatus,
   patchHostChapter,
@@ -18,6 +20,9 @@ import {
   rollbackHostBook,
   updateHostBookConfig,
   updateHostTruthFile,
+  type HostBootstrapFactInput,
+  type HostBootstrapHookInput,
+  type HostBootstrapSummaryInput,
   type HostStateDeltaInput,
 } from "./operations.js";
 import type {
@@ -47,6 +52,7 @@ const SERVER_INSTRUCTIONS = [
   "1. Call inkos_list_works or inkos_get_book_context to inspect progress, control docs, active facts, pending hooks, and recent chapters.",
   "2. Check progress.pendingProjectionChapter before writing new chapters. If a chapter has a pending/degraded projection, inspect it with inkos_read_chapter + inkos_inspect_state(snapshotChapter: N-1) and repair with inkos_apply_state_delta(deltas: [...]).",
   "3. Write or revise prose directly in Antigravity, then persist atomically via inkos_commit_chapter (new chapter + RuntimeStateDelta), inkos_patch_chapter (multi-patch spot-fix), inkos_replace_chapter, inkos_update_truth_file, inkos_update_book_config, or inkos_export_book.",
+  "3b. Continuation / dropped-novel rescue workflow: import an existing manuscript (with optional maxChapter cutoff + discarded reference archive) via inkos_import_manuscript, author continuation story/style_guide.md & canon via inkos_update_truth_file, jump runtime state directly to the cutoff chapter via inkos_bootstrap_imported_state, then continue with inkos_get_book_context(recentChapterCount: 3, includeStyleAnchors: true, view: 'writer') + inkos_commit_chapter.",
   "4. Run inkos_apply_state_delta or book_rules.md updates in their own turn (avoid mixing deeply nested payloads with large parallel batches). Nested params (runtimeStateDelta, deltas, delta, patches, bookRulesData) also accept JSON-encoded strings as a lazy-mode fallback.",
   "Optional pipeline workflow: if the InkOS workspace has its own LLM API key configured, inkos_pipeline_* tools delegate writing, revision, continuity review, or state resync to InkOS's internal multi-agent pipeline.",
   "All tools accept an optional projectRoot parameter to target any InkOS workspace directory.",
@@ -476,6 +482,7 @@ export function createInkosMcpServer(options: InkosMcpServerOptions): InkosMcpSe
             pov: { type: "string", description: "Optional POV character name for epistemicGuard knowledge-boundary filtering." },
             includeHookEvidence: { type: "boolean", description: "Attach verbatim prose excerpts from seed/latest chapters for active hooks (default: false)." },
             evidenceHookIds: { type: "array", items: { type: "string" }, description: "Specific hookIds whose seed/latest verbatim prose excerpts should be attached." },
+            includeStyleAnchors: { type: "boolean", description: "Attach stratified verbatim prose anchors (opening/midpoint/pre-continuation tail) to keep voice cadence locked (default: false)." },
           },
         },
         annotations: { title: "Get Book Context", readOnlyHint: true, idempotentHint: true },
@@ -495,6 +502,7 @@ export function createInkosMcpServer(options: InkosMcpServerOptions): InkosMcpSe
         pov: optionalString(args, "pov"),
         includeHookEvidence: optionalBoolean(args, "includeHookEvidence"),
         evidenceHookIds: optionalStringArray(args, "evidenceHookIds"),
+        includeStyleAnchors: optionalBoolean(args, "includeStyleAnchors"),
       }),
     },
     {
@@ -852,6 +860,161 @@ export function createInkosMcpServer(options: InkosMcpServerOptions): InkosMcpSe
         targetChapter: requiredInt(args, "targetChapter"),
         confirm: optionalBoolean(args, "confirm"),
       }),
+    },
+    {
+      definition: {
+        name: "inkos_import_manuscript",
+        description: "Deterministic zero-LLM import of an existing unfinished/dropped novel from a local .txt/.md file, chapter directory, or inline chapter array into an InkOS book (provenance: imported). Supports dryRun preview, maxChapter cutoff truncation, archiving discarded chapters as non-canonical reference, and stratified style sample extraction.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            projectRoot: PROJECT_ROOT_PROP,
+            bookId: BOOK_ID_PROP,
+            title: { type: "string", description: "Book title (used when creating a new book)." },
+            genre: { type: "string", description: "Book genre (default: 其他 / general)." },
+            platform: { type: "string", description: "Target platform (default: other)." },
+            language: { type: "string", enum: ["zh", "en"], description: "Override auto-detected language." },
+            chapterWordCount: { type: "integer", minimum: 500, description: "Target chapter length (auto-inferred from median imported chapter length if omitted)." },
+            targetChapters: { type: "integer", minimum: 1, description: "Planned total chapters (default: importedCount + 30)." },
+            sourcePath: { type: "string", description: "Local .txt/.md file path (auto-split) or directory of .md/.txt chapters." },
+            chapters: {
+              type: "array",
+              description: "Inline array of { title, content } chapters (also accepts JSON string). Mutually exclusive with sourcePath.",
+              items: {
+                type: "object",
+                properties: {
+                  title: { type: "string" },
+                  content: { type: "string" },
+                },
+                required: ["title", "content"],
+              },
+            },
+            splitPattern: { type: "string", description: "Optional custom regex for single-file chapter splitting." },
+            includePreamble: { type: "boolean", description: "Include leading text before first chapter heading as prologue chapter (default: false)." },
+            fromChapter: { type: "integer", minimum: 1, description: "1-based start chapter index to import (default: 1)." },
+            maxChapter: { type: "integer", minimum: 1, description: "1-based cutoff chapter index (truncate before a dropped/bad ending)." },
+            archiveDiscardedAfterCutoff: { type: "boolean", description: "Save chapters after maxChapter to story/discarded_reference.md as non-canonical reference (default: true)." },
+            continuationDirection: { type: "string", description: "Author's continuation/rescue goals written into story/author_intent.md." },
+            createBook: { type: "boolean", description: "Create the book and work.json automatically if bookId does not exist yet (default: true)." },
+            dryRun: { type: "boolean", description: "Preview detected chapters, cutoff, word counts, and stratified style passages without writing files." },
+          },
+        },
+        annotations: { title: "Import Manuscript (Continuation)", readOnlyHint: false, destructiveHint: false },
+      },
+      handler: async (args) => {
+        const rawChapters = parseStructuredObjectArray(args.chapters, "chapters", { required: false, nonEmpty: true });
+        const chapters = rawChapters?.map((item, idx) => ({
+          title: requiredString(item, "title"),
+          content: typeof item.content === "string" ? item.content : requiredString(item, `chapters[${idx}].content`),
+        }));
+        const lang = optionalString(args, "language");
+        return importHostManuscript(await rootOf(args), {
+          bookId: optionalString(args, "bookId"),
+          title: optionalString(args, "title"),
+          genre: optionalString(args, "genre"),
+          platform: optionalString(args, "platform") as import("../models/book.js").Platform | undefined,
+          language: lang === "zh" || lang === "en" ? lang : undefined,
+          chapterWordCount: optionalInt(args, "chapterWordCount"),
+          targetChapters: optionalInt(args, "targetChapters"),
+          sourcePath: optionalString(args, "sourcePath"),
+          chapters,
+          splitPattern: optionalString(args, "splitPattern"),
+          includePreamble: optionalBoolean(args, "includePreamble"),
+          fromChapter: optionalInt(args, "fromChapter"),
+          maxChapter: optionalInt(args, "maxChapter"),
+          archiveDiscardedAfterCutoff: optionalBoolean(args, "archiveDiscardedAfterCutoff"),
+          continuationDirection: optionalString(args, "continuationDirection"),
+          createBook: optionalBoolean(args, "createBook"),
+          dryRun: optionalBoolean(args, "dryRun"),
+        });
+      },
+    },
+    {
+      definition: {
+        name: "inkos_bootstrap_imported_state",
+        description: "Atomically install a validated Schema v2 runtime state snapshot directly at an imported cutoff chapter N (live story/state/* + derived Markdown + story/snapshots/N + work.json), skipping N sequential replay calls for long imported novels. facts, hooks, and chapterSummaries also accept JSON-encoded strings.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            projectRoot: PROJECT_ROOT_PROP,
+            bookId: BOOK_ID_PROP,
+            throughChapter: { type: "integer", minimum: 1, description: "Cutoff chapter number N to bootstrap state through." },
+            facts: {
+              type: "array",
+              description: "Canonical active (and optional historical) facts established by chapter N.",
+              items: {
+                type: "object",
+                properties: {
+                  subject: { type: "string" },
+                  predicate: { type: "string" },
+                  object: { type: "string" },
+                  validFromChapter: { type: "integer", minimum: 0 },
+                  validUntilChapter: { type: "integer", minimum: 0, description: "Optional chapter when this fact expired (omit for still-active facts)." },
+                  sourceChapter: { type: "integer", minimum: 0 },
+                },
+                required: ["subject", "predicate", "object"],
+              },
+            },
+            hooks: {
+              type: "array",
+              description: "Unresolved (and optional resolved) hooks through chapter N, with optional knownBy and revealAfterChapter.",
+              items: {
+                type: "object",
+                properties: {
+                  hookId: { type: "string" },
+                  startChapter: { type: "integer", minimum: 0 },
+                  type: { type: "string" },
+                  status: { type: "string", enum: ["open", "progressing", "deferred", "resolved", "superseded"] },
+                  lastAdvancedChapter: { type: "integer", minimum: 0 },
+                  expectedPayoff: { type: "string" },
+                  notes: { type: "string" },
+                  dependsOn: { type: "array", items: { type: "string" } },
+                  paysOffInArc: { type: "string" },
+                  knownBy: { type: "array", items: { type: "string" } },
+                  revealAfterChapter: { type: "integer", minimum: 1 },
+                },
+                required: ["hookId", "type", "expectedPayoff", "notes"],
+              },
+            },
+            chapterSummaries: {
+              type: "array",
+              description: "Milestone or full chapter summaries (1..throughChapter, unique chapter numbers).",
+              items: {
+                type: "object",
+                properties: {
+                  chapter: { type: "integer", minimum: 1 },
+                  title: { type: "string" },
+                  characters: { type: "string" },
+                  events: { type: "string" },
+                  stateChanges: { type: "string" },
+                  hookActivity: { type: "string" },
+                  mood: { type: "string" },
+                  chapterType: { type: "string" },
+                },
+                required: ["chapter", "events"],
+              },
+            },
+            overwrite: { type: "boolean", description: "Allow replacing existing runtime state when lastAppliedChapter > 0 (default: false)." },
+            allowNonImported: { type: "boolean", description: "Allow bootstrapping across chapters whose provenance is not 'imported' (default: false)." },
+          },
+          required: ["throughChapter", "facts", "hooks", "chapterSummaries"],
+        },
+        annotations: { title: "Bootstrap Imported State", readOnlyHint: false, destructiveHint: false },
+      },
+      handler: async (args) => {
+        const rawFacts = parseStructuredObjectArray(args.facts, "facts", { required: true })!;
+        const rawHooks = parseStructuredObjectArray(args.hooks, "hooks", { required: true })!;
+        const rawSummaries = parseStructuredObjectArray(args.chapterSummaries, "chapterSummaries", { required: true })!;
+        return bootstrapImportedState(await rootOf(args), {
+          bookId: optionalString(args, "bookId"),
+          throughChapter: requiredInt(args, "throughChapter"),
+          facts: rawFacts as unknown as ReadonlyArray<HostBootstrapFactInput>,
+          hooks: rawHooks as unknown as ReadonlyArray<HostBootstrapHookInput>,
+          chapterSummaries: rawSummaries as unknown as ReadonlyArray<HostBootstrapSummaryInput>,
+          overwrite: optionalBoolean(args, "overwrite"),
+          allowNonImported: optionalBoolean(args, "allowNonImported"),
+        });
+      },
     },
   ];
 

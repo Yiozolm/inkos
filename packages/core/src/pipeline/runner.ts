@@ -65,7 +65,7 @@ import { selectBookReferenceContext } from "../references/reference-context.js";
 import type { ActivatedSkillGuidance } from "../agent/skill-tool.js";
 import { loadAvailableAgentSkills, mergeActivatedSkillGuidance } from "../skills/index.js";
 import { commitAtomicFileSet } from "../utils/atomic-file-set.js";
-import { compileStyleGuide } from "../agents/style-guide.js";
+import { compileStyleGuide, type StyleGuideMode, type StyleSampleChapter } from "../agents/style-guide.js";
 import { compileImportSource, renderCompleteImportSource } from "../agents/import-context.js";
 
 function mergeChapterRevisionInstructions(
@@ -193,6 +193,8 @@ export interface ImportChaptersInput {
   /** "continuation" (default) = pick up where the text left off, no new spacetime.
    *  "series" = shared universe but independent new story, requires new spacetime. */
   readonly importMode?: "continuation" | "series";
+  /** Auto-compile continuation story/style_guide.md during Step 1 when absent (default: true for continuation mode). */
+  readonly generateStyleGuide?: boolean;
 }
 
 export interface ImportChaptersResult {
@@ -1648,9 +1650,20 @@ export class PipelineRunner {
   // Import operations (style imitation + canon for spinoff)
   // ---------------------------------------------------------------------------
 
-  async generateStyleGuide(bookId: string, referenceText: string, sourceName?: string): Promise<string> {
+  async generateStyleGuide(
+    bookId: string,
+    referenceText: string,
+    sourceName?: string,
+    options?: {
+      readonly mode?: StyleGuideMode;
+      readonly chapters?: ReadonlyArray<StyleSampleChapter>;
+      readonly maxSampleChars?: number;
+    },
+  ): Promise<string> {
     const sample = referenceText.trim();
-    if (!sample) throw new Error("Reference text is required for style extraction.");
+    if (!sample && (!options?.chapters || options.chapters.length === 0)) {
+      throw new Error("Reference text is required for style extraction.");
+    }
 
     const bookDir = this.state.bookDir(bookId);
     const storyDir = join(bookDir, "story");
@@ -1662,8 +1675,11 @@ export class PipelineRunner {
       model: this.config.model,
       projectRoot: this.config.projectRoot,
       referenceText: sample,
+      chapters: options?.chapters,
       sourceName,
       language,
+      mode: options?.mode,
+      maxSampleChars: options?.maxSampleChars,
       activeSkills: this.currentActivatedSkills("style-guide"),
       signal: this.currentAbortSignal(),
     });
@@ -1775,6 +1791,19 @@ export class PipelineRunner {
         await this.resetImportReplayTruthFiles(bookDir, resolvedLanguage);
         await this.state.saveChapterIndex(input.bookId, [], { allowEmptyWithChapterFiles: true });
         await this.state.snapshotState(input.bookId, 0);
+
+        const shouldBuildStyleGuide = (input.generateStyleGuide ?? !isSeries)
+          && !(await readFile(join(bookDir, "story", "style_guide.md"), "utf-8").then((t) => Boolean(t.trim())).catch(() => false));
+        if (shouldBuildStyleGuide) {
+          log?.info(this.localize(resolvedLanguage, {
+            zh: "提取原著续写文风与角色声纹指南...",
+            en: "Extracting continuation style & voice guide from source chapters...",
+          }));
+          await this.generateStyleGuide(input.bookId, "", book.title, {
+            mode: "continuation",
+            chapters: input.chapters.map((ch, idx) => ({ number: idx + 1, title: ch.title, content: ch.content })),
+          });
+        }
 
         log?.info(this.localize(resolvedLanguage, {
           zh: "基础设定已生成。",

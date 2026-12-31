@@ -458,7 +458,14 @@ export {
 } from "./agents/researcher.js";
 export { StateValidatorAgent } from "./agents/state-validator.js";
 export { createInitialRuntimeState, loadRuntimeStateSnapshot, buildRuntimeStateArtifacts, saveRuntimeStateSnapshot, type RuntimeStateArtifacts } from "./state/runtime-state-store.js";
-export { splitChapters, type SplitChapter } from "./utils/chapter-splitter.js";
+export {
+  splitChapters,
+  splitChaptersDetailed,
+  readChapterHeading,
+  type SplitChapter,
+  type SplitChaptersOptions,
+  type SplitChaptersDetailedResult,
+} from "./utils/chapter-splitter.js";
 export * from "./translation/index.js";
 export { countChapterLength, resolveLengthCountingMode, formatLengthCount, buildLengthSpec, defaultChapterLength, DEFAULT_CHAPTER_LENGTH_ZH, DEFAULT_CHAPTER_LENGTH_EN, type LengthLanguage } from "./utils/length-metrics.js";
 export { createLogger, createStderrSink, createJsonLineSink, nullSink, type Logger, type LogSink, type LogLevel, type LogEntry } from "./utils/logger.js";
@@ -624,7 +631,13 @@ export { exportInk } from "./interactive-film/export-ink.js";
 export { buildPlayableHtml } from "./interactive-film/export-html.js";
 export { ingestMaterial, type IngestMaterialInput, type MaterialAsset } from "./materials/ingest.js";
 export { runWorkerAgent, type WorkerAgentOptions } from "./agent/worker-agent.js";
-export { compileStyleGuide } from "./agents/style-guide.js";
+export {
+  compileStyleGuide,
+  sampleStyleReferenceText,
+  type StyleGuideMode,
+  type StyleSampleChapter,
+  type SampleStyleReferenceResult,
+} from "./agents/style-guide.js";
 export { LLM_API_FORMATS, isLLMApiFormat, toPiApi, type LLMApiFormat } from "./llm/api-format.js";
 export * from "./harness/index.js";
 export * from "./mcp/index.js";

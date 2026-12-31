@@ -80,6 +80,15 @@ If \`progress.pendingProjectionChapter\` is not \`null\`:
 - **Update long-term direction or specs**: Use \`inkos_update_truth_file\` (for \`author_intent.md\`, \`current_focus.md\`, outlines, role cards, etc.) and \`inkos_update_book_config\` (for \`chapterWordCount\`, \`targetChapters\`, length bounds — pass \`0\` to clear bounds). Never overwrite derived projection markdown files directly.
 - **Export manuscript**: Use \`inkos_export_book\` (\`txt\`, \`md\`, or \`epub\`).
 
+## 3b. Continuation & Dropped-Novel Rescue Workflow (Zero-API-Key Fast Import)
+
+When continuing an unfinished or dropped novel (including truncating before a bad ending):
+
+1. **Preview & import raw chapters deterministically**: Call \`inkos_import_manuscript\` with \`dryRun: true\` first to verify splitting (\`第X章/回\`, \`卷X 第Y章\`, \`楔子/序章\`, \`001 标题\`, or \`splitPattern\`), then call again with \`dryRun: false\`. Use \`maxChapter: N\` to truncate before a bad ending — trailing chapters are automatically archived to \`story/discarded_reference.md\` (non-canonical reference, inspectable via \`inkos_read_story_file\` to salvage useful lore without polluting canon).
+2. **Author continuation canon & style voice profile**: Using the returned \`sampleStylePassages\` and key chapters, write \`story/style_guide.md\` (explicitly preserving the original author's narrative distance, cadence, character speech tics, forms of address, anti-AI-cliché guardrails, and 3–5 short verbatim exemplar snippets), \`story/book_rules.md\`, \`story/outline/story_frame.md\`, \`story/outline/volume_map.md\`, and \`story/roles/*\` via \`inkos_update_truth_file\`.
+3. **Bootstrap milestone state in one atomic call**: Instead of replaying N sequential deltas, call \`inkos_bootstrap_imported_state(throughChapter: N, facts, hooks, chapterSummaries)\` to jump live state + \`story/snapshots/N\` straight to chapter \`N\` (validates Schema v2 and clears projection gaps).
+4. **Continue seamlessly**: Call \`inkos_get_book_context(recentChapterCount: 3, includeStyleAnchors: true, includeHookEvidence: true, view: "writer")\` so the host writes chapter \`N + 1\` locked onto the original prose cadence and unresolved promises, then commit with \`inkos_commit_chapter\`.
+
 ## 4. Tool Invocation & Stability Hygiene
 
 - **Tool names**: This skill uses bare tool names. Hosts usually add their own prefix (for example \`mcp__inkos__inkos_*\` or \`mcp_inkos_inkos_*\`); call whichever form the host lists.
